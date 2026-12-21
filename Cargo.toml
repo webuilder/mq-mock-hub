@@ -1,6 +1,6 @@
 [package]
 name = "mq-mock-hub"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 description = "向 MQ（初版支持 Kafka）按固定间隔发送 mock 报文的桌面工具"
 readme = "README.md"
