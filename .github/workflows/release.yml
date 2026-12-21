@@ -19,17 +19,56 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
 
+      - name: Install Rust toolchain (stable, minimal)
+        shell: pwsh
+        run: |
+          if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
+            Write-Output "::error title=rustup not found on PATH::$($env:PATH -replace ';', '%0A')"
+            exit 1
+          }
+          rustup toolchain install stable --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default stable
+
+      - name: Environment info
+        shell: pwsh
+        run: |
+          "pwsh $($PSVersionTable.PSVersion)"
+          "CARGO_HOME=$env:CARGO_HOME  RUSTUP_HOME=$env:RUSTUP_HOME  RUSTUP_TOOLCHAIN=$env:RUSTUP_TOOLCHAIN  CMAKE_GENERATOR=$env:CMAKE_GENERATOR"
+          where.exe cargo rustc rustup cmake 2>&1
+          cargo --version
+          rustc --version
+          cmake --version | Select-Object -First 1
+          & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -all -products * -property installationPath
+
       - name: Build
-        run: cargo build --release --locked
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "continue"
+          cargo build --release --locked 2>&1 | Tee-Object -FilePath build.log
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $tail = ((Get-Content build.log -Tail 60) -join "%0A") -replace "%", "%25"
+            if ($tail.Length -gt 6000) { $tail = $tail.Substring($tail.Length - 6000) }
+            Write-Output "::error title=cargo build failed (exit code $code), last 60 lines::$tail"
+            exit $code
+          }
 
       - name: Test
-        run: cargo test --release --locked
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "continue"
+          cargo test --release --locked 2>&1 | Tee-Object -FilePath test.log
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $tail = ((Get-Content test.log -Tail 60) -join "%0A") -replace "%", "%25"
+            if ($tail.Length -gt 6000) { $tail = $tail.Substring($tail.Length - 6000) }
+            Write-Output "::error title=cargo test failed (exit code $code), last 60 lines::$tail"
+            exit $code
+          }
 
       - name: Package
         shell: pwsh
