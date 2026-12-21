@@ -1,0 +1,10 @@
+{"orderId":"SO202612210001","userId":"U1001","amount":129,"status":"PAID","items":[{"sku":"SKU-001","qty":2}],"createdAt":"2026-12-21 10:00:00"}
+{"orderId":"SO202612210002","userId":"U1002","amount":59.9,"status":"PAID","items":[{"sku":"SKU-002","qty":1}],"createdAt":"2026-12-21 10:00:01"}
+{"orderId":"SO202612210003","userId":"U1003","amount":299,"status":"CREATED","items":[{"sku":"SKU-003","qty":1}],"createdAt":"2026-12-21 10:00:02"}
+{"orderId":"SO202612210004","userId":"U1001","amount":18.5,"status":"CANCELLED","items":[{"sku":"SKU-004","qty":5}],"createdAt":"2026-12-21 10:00:03"}
+{"orderId":"SO202612210005","userId":"U1004","amount":880,"status":"PAID","items":[{"sku":"SKU-005","qty":1}],"createdAt":"2026-12-21 10:00:04"}
+{"orderId":"SO202612210006","userId":"U1002","amount":42,"status":"SHIPPED","items":[{"sku":"SKU-006","qty":2}],"createdAt":"2026-12-21 10:00:05"}
+{"orderId":"SO202612210007","userId":"U1005","amount":199.9,"status":"CREATED","items":[{"sku":"SKU-007","qty":1}],"createdAt":"2026-12-21 10:00:06"}
+{"orderId":"SO202612210008","userId":"U1003","amount":76.8,"status":"PAID","items":[{"sku":"SKU-008","qty":3}],"createdAt":"2026-12-21 10:00:07"}
+{"orderId":"SO202612210009","userId":"U1006","amount":1200,"status":"PAID","items":[{"sku":"SKU-009","qty":1}],"createdAt":"2026-12-21 10:00:08"}
+{"orderId":"SO202612210010","userId":"U1001","amount":15,"status":"CANCELLED","items":[{"sku":"SKU-010","qty":1}],"createdAt":"2026-12-21 10:00:09"}

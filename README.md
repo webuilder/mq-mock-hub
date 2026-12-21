@@ -1,0 +1,175 @@
+# MQ Mock Hub
+
+用 Rust（egui / eframe）编写的桌面工具：从文本文件读取 mock 报文（每行一条），按固定间隔逐行循环发送到消息队列。
+支持配置多个 MQ 连接、每个连接下配置多个 mock 任务，所有配置以 JSON 保存。初版支持 **Kafka**（基于 librdkafka）。
+
+![界面截图](docs/screenshot.png)
+
+## 功能
+
+- **多连接**：可创建多个 Kafka 连接（broker 列表、PLAINTEXT / SSL / SASL_PLAINTEXT / SASL_SSL、SASL 账号密码），支持「测试连接」和刷新 Topic 列表
+- **多任务**：每个任务指定所属连接、数据文件、Topic、发送间隔，可启动 / 停止 / 重启 / 复制 / 删除，也可「启动全部」「停止全部」
+- **发送间隔**：预设 0.5 秒 / 1 秒 / 2 秒 / 5 秒，或自定义（毫秒，50 ms ~ 24 小时）
+- **循环发送**：数据文件按行依次发送，发到末尾后回到第一行继续；每条报文同步等待 broker 确认后再计时下一条
+- **实时状态**：已发送 / 失败数、当前轮次、下一行、最近报文、最近错误，以及每个任务的运行日志（保留最近 200 条）
+- **自动运行**：任务可勾选「程序启动时自动开始」
+- **配置持久化**：连接与任务全部保存在 JSON 配置文件中，支持打开其它配置、另存为；关闭窗口时自动保存未保存的修改
+- 架构上预留了 MQ 类型枚举（`BrokerKind`），后续可扩展 RocketMQ / RabbitMQ 等
+
+## 环境要求
+
+| 组件 | 说明 |
+| --- | --- |
+| Rust 工具链 | 建议 1.88 或更高（已在 1.100.1 stable-x86_64-pc-windows-msvc 验证） |
+| CMake 3.x + Visual Studio Build Tools（含「使用 C++ 的桌面开发」工作负载） | rdkafka 以 `cmake-build` 特性从源码编译 librdkafka |
+| Docker Desktop（可选） | 用于一键启动本地 Kafka |
+
+Windows 上如果既安装了 Visual Studio 2026 又使用 CMake < 4.1，cmake crate 会选择 CMake 不认识的 `Visual Studio 18 2026` 生成器导致编译失败。
+仓库里的 `.cargo/config.toml` 已把生成器固定为 `Visual Studio 17 2022`（可用环境变量 CMAKE_GENERATOR 覆盖）。
+
+## 构建与运行
+
+```powershell
+# 克隆后在本目录执行
+cargo run                       # 开发运行（debug）
+cargo build --release           # 发布构建，产物在 target\release\mq-mock-hub.exe
+
+# 需要 SSL / SASL_SSL 时
+cargo build --release --features kafka-ssl
+```
+
+> Debug 构建链接时可能出现 `LNK4098: 默认库“MSVCRTD”与其他库的使用冲突` 警告：CMake 给 librdkafka 的 Debug 配置使用了 /MDd，而 Rust 默认使用动态 CRT。
+> 该警告不影响运行；Release 构建不存在此问题。
+> `kafka-ssl` 特性会从源码编译 OpenSSL，Windows 上需要 Strawberry Perl 和 NASM。
+
+## 启动本地 Kafka（Docker）
+
+仓库自带 `docker-compose.yml`（apache/kafka 3.9，KRaft 单节点，无需 ZooKeeper，Topic 不存在时自动创建）：
+
+```powershell
+docker compose up -d                                   # 启动，宿主机地址 localhost:9092
+docker compose logs -f kafka                           # 看到 "Kafka Server started" 即可
+
+# 验证：列出 / 手动创建 topic，并消费 mq-mock-hub 发出的报文
+docker exec mq-mock-hub-kafka /opt/kafka/bin/kafka-topics.sh --list --bootstrap-server localhost:9092
+docker exec mq-mock-hub-kafka /opt/kafka/bin/kafka-console-consumer.sh --topic mock-orders --from-beginning --bootstrap-server localhost:9092
+
+docker compose down            # 停止（数据保留在容器卷中）
+docker compose down -v         # 停止并清除数据
+```
+
+程序首次启动时会自动生成一个指向 `localhost:9092` 的「本地 Kafka (Docker)」连接和一个示例任务，点击「启动」即可向 `mock-orders` 发送 `sample-data/orders.txt`。
+
+## 使用步骤
+
+1. **新建连接**：左侧「MQ 连接」→「+ 新建」，填写名称、broker 地址（如 `localhost:9092` 或 `host1:9092,host2:9092`）、安全协议；点「测试连接」确认在线后保存
+2. **新建任务**：右上「+ 新建任务」，填写任务名称、所属连接、数据文件（「浏览…」选择，或直接填路径）、Topic（可从已有 Topic 下拉选择）、发送间隔
+3. **启动**：在任务列表点「启动」，或在任务配置区点「启动任务」；下方「运行状态」实时显示进度与日志
+4. **保存配置**：点「保存配置」或按 `Ctrl+S`；关闭窗口时若有未保存修改也会自动保存
+
+快捷键：`Ctrl+O` 打开其它配置文件，`Ctrl+S` 保存，`Ctrl+Shift+S` 另存为。
+
+## 配置文件
+
+默认位置：`%APPDATA%mq-mock-hubconfig.json`（Windows；其它系统为用户配置目录下的 `mq-mock-hub/config.json`）。
+也可以把配置文件路径作为第一个命令行参数传入：`mq-mock-hub.exe D:democonfig.json`。
+
+配置文件损坏时会把原文件备份为 `config.bak-时间戳.json` 并回退到默认配置。
+
+```json
+{
+  "version": 1,
+  "connections": [
+    {
+      "id": "conn-local",
+      "name": "本地 Kafka (Docker)",
+      "kind": "kafka",
+      "kafka": {
+        "brokers": "localhost:9092",
+        "security_protocol": "plaintext"
+      }
+    },
+    {
+      "id": "conn-prod",
+      "name": "生产集群",
+      "kind": "kafka",
+      "kafka": {
+        "brokers": "kafka1:9092,kafka2:9092",
+        "security_protocol": "sasl_ssl",
+        "sasl": { "mechanism": "scram-sha-256", "username": "user", "password": "pass" }
+      }
+    }
+  ],
+  "jobs": [
+    {
+      "id": "job-orders",
+      "name": "订单报文示例",
+      "connection_id": "conn-local",
+      "data_file": "D:/data/orders.txt",
+      "topic": "mock-orders",
+      "interval": "1s",
+      "auto_start": true
+    },
+    {
+      "id": "job-payments",
+      "name": "支付回调",
+      "connection_id": "conn-local",
+      "data_file": "D:/data/payments.txt",
+      "topic": "mock-payments",
+      "interval": { "custom": { "millis": 300 } },
+      "auto_start": false
+    }
+  ],
+  "selected_connection_id": "conn-local",
+  "selected_job_id": "job-orders"
+}
+```
+
+字段说明：
+
+- `security_protocol`：`plaintext` / `ssl` / `sasl_plaintext` / `sasl_ssl`；SASL 时需要 `sasl`（`mechanism`：`plain` / `scram-sha-256` / `scram-sha-512`）
+- `interval`：`"500ms"` / `"1s"` / `"2s"` / `"5s"`，或自定义 `{"custom":{"millis":300}}`
+- `auto_start`：程序启动或加载该配置时自动开始发送
+- 带默认值的字段（`security_protocol`、`interval`、`auto_start`、`version` 等）可以省略
+
+## 数据文件格式
+
+UTF-8 文本（允许 BOM），**每行一条报文**，行尾空白会被去掉，空行会被忽略；文件内容不限格式（JSON、CSV、XML、任意字符串）。
+程序不解析报文内容，原样作为 Kafka 消息体（value）发送。示例：
+
+- `sample-data/orders.txt`：每行一个 JSON 订单
+- `sample-data/positions.csv`：每行一条 CSV 车辆位置
+
+## 测试
+
+```powershell
+cargo test                                                     # 单元测试（配置读写、间隔、数据文件解析、PNG 编码等）
+docker compose up -d
+cargo test --test kafka_roundtrip -- --ignored --nocapture    # 端到端：发送 → 消费，校验数量与顺序
+```
+
+端到端测试默认连接 `localhost:9092`，可用环境变量 `KAFKA_BROKERS` 指定其它地址。
+
+## 项目结构
+
+```
+src/
+  main.rs     程序入口（窗口、启动失败提示）
+  app.rs      egui 界面：连接面板、任务列表、任务配置、运行状态与日志
+  config.rs   连接 / 任务 / 间隔数据模型，JSON 读写与损坏恢复
+  kafka.rs    librdkafka 客户端配置、同步生产者、元数据探测
+  runner.rs   任务发送线程与运行状态、数据文件读取
+  fonts.rs    中文字体加载（跟随系统）
+  util.rs     文本预览、时间格式化、PNG 编码、panic 记录
+tests/
+  kafka_roundtrip.rs   端到端测试（需要本地 Kafka）
+sample-data/           示例数据文件
+docker-compose.yml     本地 Kafka
+```
+
+## 路线图
+
+- [x] Kafka（PLAINTEXT / SSL / SASL）
+- [ ] RocketMQ
+- [ ] RabbitMQ
+- [ ] 可调的上下分栏、深色主题切换
