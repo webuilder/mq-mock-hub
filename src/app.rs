@@ -150,6 +150,24 @@ fn pick_data_file(current: &str) -> Option<String> {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, cfg_path: Option<PathBuf>) -> Self {
+        Self::apply_styles(&cc.egui_ctx);
+        Self::init(cfg_path)
+    }
+
+    /// 字号、间距等样式设置。只依赖 egui 的 Context，与窗口、事件循环无关。
+    fn apply_styles(ctx: &egui::Context) {
+        ctx.all_styles_mut(|style| {
+            set_text_size(style, egui::TextStyle::Body, 15.0);
+            set_text_size(style, egui::TextStyle::Button, 14.5);
+            set_text_size(style, egui::TextStyle::Small, 12.5);
+            set_text_size(style, egui::TextStyle::Monospace, 13.0);
+            set_text_size(style, egui::TextStyle::Heading, 20.0);
+            style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        });
+    }
+
+    /// 加载配置并构造应用状态。不依赖 eframe，因此可以在单元测试里直接构造。
+    fn init(cfg_path: Option<PathBuf>) -> Self {
         let cfg_path = cfg_path.unwrap_or_else(AppConfig::default_path);
         let (cfg, warning) = AppConfig::load(&cfg_path);
 
@@ -181,15 +199,6 @@ impl App {
                 .filter(|p| !p.as_os_str().is_empty()),
             screenshot_requested: false,
         };
-
-        cc.egui_ctx.all_styles_mut(|style| {
-            set_text_size(style, egui::TextStyle::Body, 15.0);
-            set_text_size(style, egui::TextStyle::Button, 14.5);
-            set_text_size(style, egui::TextStyle::Small, 12.5);
-            set_text_size(style, egui::TextStyle::Monospace, 13.0);
-            set_text_size(style, egui::TextStyle::Heading, 20.0);
-            style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        });
 
         if let Some(w) = warning {
             app.toast_error(w);
@@ -1523,6 +1532,7 @@ impl App {
         };
         let mut open = true;
         let mut save = false;
+        let mut cancel = false;
 
         let window = egui::Window::new("MQ 连接配置")
             .id(egui::Id::new("conn_dialog"))
@@ -1659,8 +1669,10 @@ impl App {
                     if ui.button("保存").clicked() {
                         save = true;
                     }
+                    // 不能用 ui.close()：Window 内部的 Collapsible 同样是 closable 的，
+                    // ui.close() 会把窗口折叠成只剩标题栏（并持久化折叠状态），而不是关闭它
                     if ui.button("取消").clicked() {
-                        ui.close();
+                        cancel = true;
                     }
                 });
             });
@@ -1678,6 +1690,9 @@ impl App {
                 }
                 Err(e) => dlg.error = Some(e),
             }
+        }
+        if cancel {
+            open = false;
         }
         if open {
             self.conn_dialog = Some(dlg);
@@ -1715,6 +1730,7 @@ impl App {
         };
         let mut open = true;
         let mut yes = false;
+        let mut cancel = false;
         egui::Window::new(title)
             .id(egui::Id::new("confirm_dialog"))
             .collapsible(false)
@@ -1733,8 +1749,9 @@ impl App {
                     {
                         yes = true;
                     }
+                    // 同上：不要用 ui.close()，否则窗口会被折叠而不是关闭
                     if ui.button("取消").clicked() {
-                        ui.close();
+                        cancel = true;
                     }
                 });
             });
@@ -1743,8 +1760,13 @@ impl App {
                 Confirm::DeleteConnection(id) => self.delete_connection(&id),
                 Confirm::DeleteJob(id) => self.delete_job(&id),
             }
-        } else if open {
-            self.confirm = Some(confirm);
+        } else {
+            if cancel {
+                open = false;
+            }
+            if open {
+                self.confirm = Some(confirm);
+            }
         }
     }
 
@@ -1797,4 +1819,77 @@ impl eframe::App for App {
         }
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::{Harness, kittest::Queryable};
+
+    /// 写一个没有任何连接和任务的临时配置文件，让应用以"首次使用"的状态启动
+    ///（此时会自动弹出「MQ 连接配置」对话框）。
+    fn empty_config() -> PathBuf {
+        let path = std::env::temp_dir().join(format!("mq-mock-hub-test-{}.json", config::new_id()));
+        std::fs::write(&path, r#"{"connections":[],"jobs":[]}"#).unwrap();
+        path
+    }
+
+    /// 用完整的 draw 流程驱动 App；窗口开得足够大，保证对话框和侧边栏按钮都可见。
+    fn harness(app: App) -> Harness<'static, App> {
+        Harness::builder()
+            .with_size(egui::vec2(1300.0, 900.0))
+            .with_max_steps(16)
+            .build_state(|ctx, app: &mut App| app.draw(ctx), app)
+    }
+
+    fn has_label(harness: &Harness<'_, App>, label: &str) -> bool {
+        harness.query_by_label(label).is_some()
+    }
+
+    /// 回归测试：对话框里点「取消」后，再点「+ 新建」必须重新显示完整表单。
+    ///
+    /// 旧实现在「取消」里调用 ui.close()。egui::Window 内部自带一个 Collapsible，
+    /// ui.close() 关闭的是它而不是 Window：窗口被"折叠"成只剩标题栏，而且折叠状态
+    /// 被记住，同时 conn_dialog 也没有清掉，于是再点「+ 新建」看到的还是那个小窗口。
+    #[test]
+    fn cancel_connection_dialog_then_reopen_shows_full_form() {
+        let cfg_path = empty_config();
+        let app = App::init(Some(cfg_path.clone()));
+        assert!(app.conn_dialog.is_some(), "空配置首次启动应自动打开新建连接对话框");
+
+        let mut harness = harness(app);
+        assert!(has_label(&harness, "保存"), "对话框应渲染出完整表单");
+
+        harness.get_by_label("取消").click();
+        harness.run();
+        assert!(harness.state().conn_dialog.is_none(), "点「取消」后对话框应关闭");
+        assert!(!has_label(&harness, "保存"), "关闭后不应再渲染对话框内容");
+
+        harness.get_by_label("+ 新建").click();
+        harness.run();
+        assert!(harness.state().conn_dialog.is_some(), "点「+ 新建」应重新打开对话框");
+        assert!(
+            has_label(&harness, "保存"),
+            "重新打开的对话框必须显示完整表单，而不是只剩标题栏"
+        );
+
+        let _ = std::fs::remove_file(&cfg_path);
+    }
+
+    #[test]
+    fn cancel_confirm_dialog_closes_it() {
+        let cfg_path = empty_config();
+        let mut app = App::init(Some(cfg_path.clone()));
+        app.conn_dialog = None;
+        app.confirm = Some(Confirm::DeleteConnection(config::new_id()));
+        let mut harness = harness(app);
+        assert!(has_label(&harness, "取消"));
+
+        harness.get_by_label("取消").click();
+        harness.run();
+        assert!(harness.state().confirm.is_none(), "点「取消」后确认框应关闭");
+        assert!(!has_label(&harness, "取消"));
+
+        let _ = std::fs::remove_file(&cfg_path);
+    }
 }
