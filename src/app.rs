@@ -9,7 +9,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use egui::{Color32, Layout, RichText};
 
-use crate::config::{self, AppConfig, BrokerKind, Connection, Interval, KafkaConfig, MockJob, SaslMechanism, SecurityProtocol};
+use crate::config::{
+    self, AppConfig, BrokerKind, Connection, Interval, KafkaConfig, MockJob, SaslMechanism, SecurityProtocol, ThemeMode,
+    BOTTOM_PANE_MAX_HEIGHT, BOTTOM_PANE_MIN_HEIGHT,
+};
 use crate::kafka;
 use crate::runner::{self, JobHandle, Level};
 use crate::util;
@@ -20,8 +23,14 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const PREVIEW_RELOAD: Duration = Duration::from_secs(3);
 /// 首帧时主区域上半部分（任务列表 + 配置）占可用高度的比例；之后按实际内容高度自适应
 const TOP_PANE_RATIO: f32 = 0.58;
-/// 下半部分（运行状态 + 日志）的最小高度，保证日志始终有足够显示空间
-const BOTTOM_PANE_MIN: f32 = 320.0;
+/// 自适应模式下上半部分（任务列表 + 配置）的最小高度
+const TOP_PANE_MIN_HEIGHT: f32 = 240.0;
+/// 自适应模式下半部分（运行状态 + 日志）的最小高度，保证日志始终有足够显示空间
+const BOTTOM_PANE_MIN_AUTO: f32 = 320.0;
+/// 自动模式下没有选中任务时下半部分的高度（此时只有一行提示，不需要给日志留空间）
+const BOTTOM_PANE_IDLE_HEIGHT: f32 = 150.0;
+/// 下半部分面板的 id；egui 把分隔条位置持久化在这个 id 下，每帧由我们写入目标高度
+const RUNTIME_PANE_ID: &str = "runtime_pane";
 /// 截图模式（环境变量 MQ_MOCK_HUB_SCREENSHOT）下，至少运行这么久后才截图
 const SCREENSHOT_DELAY: Duration = Duration::from_secs(6);
 
@@ -82,6 +91,8 @@ pub struct App {
     last_custom_ms: u64,
     /// 上一帧测得的上半部分（任务列表 + 配置）内容高度，用于自适应分栏
     top_content_height: f32,
+    /// 已经应用到 egui 的主题；与 cfg.ui.theme 不一致时才重新设置
+    theme_applied: Option<ThemeMode>,
 
     frame: u64,
     started: Instant,
@@ -103,11 +114,50 @@ fn weak_small(text: impl Into<String>) -> RichText {
     RichText::new(text).weak().small()
 }
 
-fn level_color(level: Level) -> Color32 {
+/// 语义色。egui 自带的 LIGHT_GREEN / LIGHT_RED 等常量是给深色背景用的，
+/// 在浅色主题下几乎看不清，所以按"深色 / 浅色"两套各取一组对比度足够的颜色。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tone {
+    /// 成功、运行中、在线
+    Ok,
+    /// 错误、失败、危险操作
+    Err,
+    /// 警告、进行中、未保存
+    Warn,
+    /// 一般信息（日志 INFO）
+    Info,
+    /// 次要状态文字（未启动、已停止）
+    Muted,
+}
+
+impl Tone {
+    /// 配色参考 GitHub Primer 的深浅两套色板。
+    fn color(self, ui: &egui::Ui) -> Color32 {
+        let dark = ui.visuals().dark_mode;
+        match (self, dark) {
+            (Tone::Ok, false) => Color32::from_rgb(0x1a, 0x7f, 0x37),
+            (Tone::Ok, true) => Color32::from_rgb(0x3f, 0xb9, 0x50),
+            (Tone::Err, false) => Color32::from_rgb(0xcf, 0x22, 0x2e),
+            (Tone::Err, true) => Color32::from_rgb(0xf8, 0x51, 0x49),
+            (Tone::Warn, false) => Color32::from_rgb(0x9a, 0x67, 0x00),
+            (Tone::Warn, true) => Color32::from_rgb(0xd2, 0x99, 0x22),
+            (Tone::Info, false) => Color32::from_rgb(0x09, 0x69, 0xda),
+            (Tone::Info, true) => Color32::from_rgb(0x58, 0xa6, 0xff),
+            (Tone::Muted, false) => Color32::from_rgb(0x65, 0x6d, 0x76),
+            (Tone::Muted, true) => Color32::from_rgb(0x8b, 0x94, 0x9e),
+        }
+    }
+
+    fn text(self, ui: &egui::Ui, text: impl Into<String>) -> RichText {
+        RichText::new(text).color(self.color(ui))
+    }
+}
+
+fn level_tone(level: Level) -> Tone {
     match level {
-        Level::Info => Color32::LIGHT_BLUE,
-        Level::Success => Color32::LIGHT_GREEN,
-        Level::Error => Color32::LIGHT_RED,
+        Level::Info => Tone::Info,
+        Level::Success => Tone::Ok,
+        Level::Error => Tone::Err,
     }
 }
 
@@ -151,7 +201,23 @@ fn pick_data_file(current: &str) -> Option<String> {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, cfg_path: Option<PathBuf>) -> Self {
         Self::apply_styles(&cc.egui_ctx);
-        Self::init(cfg_path)
+        let mut app = Self::init(cfg_path);
+        app.sync_theme(&cc.egui_ctx);
+        app
+    }
+
+    /// 把配置里的主题偏好应用到 egui（只在变化时调用，避免每帧重复设置）。
+    /// 「跟随系统」由 eframe 负责同步操作系统主题，这里不用自己监听。
+    fn sync_theme(&mut self, ctx: &egui::Context) {
+        if self.theme_applied != Some(self.cfg.ui.theme) {
+            let mode = self.cfg.ui.theme;
+            ctx.set_theme(match mode {
+                ThemeMode::System => egui::ThemePreference::System,
+                ThemeMode::Light => egui::ThemePreference::Light,
+                ThemeMode::Dark => egui::ThemePreference::Dark,
+            });
+            self.theme_applied = Some(mode);
+        }
     }
 
     /// 字号、间距等样式设置。只依赖 egui 的 Context，与窗口、事件循环无关。
@@ -191,6 +257,7 @@ impl App {
             file_cache: HashMap::new(),
             last_custom_ms: 300,
             top_content_height: 0.0,
+            theme_applied: None,
             frame: 0,
             started: Instant::now(),
             screenshot: std::env::var("MQ_MOCK_HUB_SCREENSHOT")
@@ -254,26 +321,26 @@ impl App {
             || self.screenshot.is_some()
     }
 
-    /// (运行中, 状态文字, 颜色, 已发送, 失败)
-    fn job_runtime_summary(&self, id: &str) -> (bool, &'static str, Color32, u64, u64) {
+    /// (运行中, 状态文字, 语义色, 已发送, 失败)
+    fn job_runtime_summary(&self, id: &str) -> (bool, &'static str, Tone, u64, u64) {
         match self.runtimes.get(id) {
-            None => (false, "未启动", Color32::GRAY, 0, 0),
+            None => (false, "未启动", Tone::Muted, 0, 0),
             Some(rt) => {
                 let s = rt.snapshot();
                 if rt.is_running() {
                     if self.pending_restart.contains(id) {
-                        (true, "重启中…", Color32::YELLOW, s.sent, s.failed)
+                        (true, "重启中…", Tone::Warn, s.sent, s.failed)
                     } else {
-                        (true, "运行中", Color32::LIGHT_GREEN, s.sent, s.failed)
+                        (true, "运行中", Tone::Ok, s.sent, s.failed)
                     }
                 } else if s.fatal {
                     if s.started_at.is_none() {
-                        (false, "启动失败", Color32::LIGHT_RED, s.sent, s.failed)
+                        (false, "启动失败", Tone::Err, s.sent, s.failed)
                     } else {
-                        (false, "异常停止", Color32::LIGHT_RED, s.sent, s.failed)
+                        (false, "异常停止", Tone::Err, s.sent, s.failed)
                     }
                 } else {
-                    (false, "已停止", Color32::GRAY, s.sent, s.failed)
+                    (false, "已停止", Tone::Muted, s.sent, s.failed)
                 }
             }
         }
@@ -772,13 +839,17 @@ impl App {
     // -----------------------------------------------------------------------
 
     fn draw(&mut self, ctx: &egui::Context) {
+        self.sync_theme(ctx);
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| self.ui_top_bar(ui));
         egui::SidePanel::left("side_connections")
             .resizable(true)
             .default_width(300.0)
             .width_range(230.0..=400.0)
             .show(ctx, |ui| self.ui_connection_panel(ui));
-        egui::CentralPanel::default().show(ctx, |ui| self.ui_main(ui));
+        // 下半部分必须先于 CentralPanel 显示：egui 按显示顺序从中央区域里切走底部一块，
+        // 之后 CentralPanel 拿到的就是上半部分的剩余区域。
+        self.ui_runtime_pane(ctx);
+        egui::CentralPanel::default().show(ctx, |ui| self.ui_jobs_pane(ui));
         self.ui_conn_dialog(ctx);
         self.ui_confirm_dialog(ctx);
         self.ui_toast(ctx);
@@ -800,17 +871,16 @@ impl App {
                 self.save_config_as();
             }
             if self.dirty {
-                ui.label(RichText::new("有未保存的修改").small().color(Color32::YELLOW));
+                ui.label(Tone::Warn.text(ui, "有未保存的修改").small());
             } else {
                 ui.label(weak_small("配置已保存"));
             }
             ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                self.ui_theme_combo(ui);
+                ui.separator();
                 let running = self.running_count();
                 if running > 0 {
-                    ui.label(
-                        RichText::new(format!("{running} 个任务运行中"))
-                            .color(Color32::LIGHT_GREEN),
-                    );
+                    ui.label(Tone::Ok.text(ui, format!("{running} 个任务运行中")));
                 }
                 ui.label(weak_small(format!(
                     "任务 {} 个 · 连接 {} 个",
@@ -837,6 +907,33 @@ impl App {
             resp.on_hover_text("点击在文件管理器中显示配置文件（Ctrl+O 打开其它配置）");
         });
         ui.add_space(2.0);
+    }
+
+    /// 顶栏右侧的主题下拉：跟随系统 / 浅色 / 深色。选择结果写入配置并标记为未保存。
+    fn ui_theme_combo(&mut self, ui: &mut egui::Ui) {
+        let before = self.cfg.ui.theme;
+        let system_hint = match ui.ctx().system_theme() {
+            Some(egui::Theme::Dark) => "跟随操作系统的外观（当前系统为深色）",
+            Some(egui::Theme::Light) => "跟随操作系统的外观（当前系统为浅色）",
+            None => "跟随操作系统的外观",
+        };
+        egui::ComboBox::from_id_salt("theme_combo")
+            .selected_text(RichText::new(format!("主题：{}", before.label())))
+            .show_ui(ui, |ui| {
+                ui.set_min_width(110.0);
+                for mode in ThemeMode::ALL {
+                    let resp = ui.selectable_value(&mut self.cfg.ui.theme, mode, mode.label());
+                    if mode == ThemeMode::System {
+                        resp.on_hover_text(system_hint);
+                    }
+                }
+            });
+        if self.cfg.ui.theme != before {
+            self.dirty = true;
+            // 立即把新主题应用到 egui（draw 开头也会同步，这里是为了本帧内就生效）
+            self.sync_theme(ui.ctx());
+            ui.ctx().request_repaint();
+        }
     }
 
     fn ui_connection_panel(&mut self, ui: &mut egui::Ui) {
@@ -896,23 +993,16 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label(weak_small(format!("{} 个任务", jobs.len())));
                         if running > 0 {
-                            ui.label(
-                                RichText::new(format!("{running} 个运行中"))
-                                    .small()
-                                    .color(Color32::LIGHT_GREEN),
-                            );
+                            ui.label(Tone::Ok.text(ui, format!("{running} 个运行中")).small());
                         }
                         if refreshing {
                             ui.spinner();
                         } else {
                             match &health {
                                 Some(Ok(n)) => ui.label(
-                                    RichText::new(format!("在线 · {n} 个 broker"))
-                                        .small()
-                                        .color(Color32::LIGHT_GREEN),
+                                    Tone::Ok.text(ui, format!("在线 · {n} 个 broker")).small(),
                                 ),
-                                Some(Err(_)) => ui
-                                    .label(RichText::new("无法连接").small().color(Color32::LIGHT_RED)),
+                                Some(Err(_)) => ui.label(Tone::Err.text(ui, "无法连接").small()),
                                 None => ui.label(weak_small("未测试")),
                             };
                         }
@@ -969,41 +1059,99 @@ impl App {
         });
     }
 
-    /// 中央区域上下分栏：上半部分（任务列表 + 任务配置）高度按内容自适应（内容多时可滚动），
-    /// 下半部分（运行状态 + 日志）占剩余高度且不小于 BOTTOM_PANE_MIN，日志填满，
-    /// 任务运行时无需滚动即可看到输出。
-    fn ui_main(&mut self, ui: &mut egui::Ui) {
-        let total = ui.available_height();
+    /// 上半部分：任务列表 + 任务配置，占中央区域的剩余高度，内容多时可滚动。
+    /// 内容的自然高度会记录下来，供自适应分栏使用。
+    fn ui_jobs_pane(&mut self, ui: &mut egui::Ui) {
+        let out = egui::ScrollArea::vertical()
+            .id_salt("main_scroll")
+            .auto_shrink([false; 2])
+            .show(ui, |ui| {
+                ui.add_space(8.0);
+                self.ui_jobs_section(ui);
+                ui.add_space(14.0);
+                self.ui_job_config_section(ui);
+                ui.add_space(12.0);
+            });
+        let measured = out.content_size.y;
+        if measured > 0.0 {
+            self.top_content_height = measured;
+        }
+    }
+
+    /// 自适应模式下上半部分需要的总高度：内容高度 + 滚动区内的上下留白 + 面板内边距。
+    fn auto_top_height(&self, total: f32) -> f32 {
         let natural = if self.top_content_height > 0.0 {
-            self.top_content_height + 12.0
+            self.top_content_height + 28.0
         } else {
             total * TOP_PANE_RATIO
         };
-        let top_height = natural
-            .max(240.0)
-            .min((total - BOTTOM_PANE_MIN).max(240.0));
-        let mut measured = 0.0;
-        ui.vertical(|ui| {
-            let out = egui::ScrollArea::vertical()
-                .id_salt("main_scroll")
-                .max_height(top_height)
-                .auto_shrink([false; 2])
-                .show(ui, |ui| {
-                    ui.add_space(8.0);
-                    self.ui_jobs_section(ui);
-                    ui.add_space(14.0);
-                    self.ui_job_config_section(ui);
-                    ui.add_space(12.0);
-                });
-            measured = out.content_size.y;
-            ui.add_space(6.0);
-            ui.separator();
-            ui.add_space(4.0);
-            self.ui_runtime_section(ui);
-            ui.add_space(4.0);
+        natural
+            .max(TOP_PANE_MIN_HEIGHT)
+            .min((total - BOTTOM_PANE_MIN_AUTO).max(TOP_PANE_MIN_HEIGHT))
+    }
+
+    /// 下半部分面板（运行状态 + 日志），与上半部分之间是一条可拖动的分隔条。
+    ///
+    /// 高度有两种来源：
+    /// - 自适应（默认，配置里没有 bottom_pane_height）：上半部分按内容高度分配，剩下的都给这里，
+    ///   但不少于 BOTTOM_PANE_MIN_AUTO，任务运行时不用滚动就能看到日志；
+    /// - 手动：用户拖过分隔条后高度记进配置，之后每帧按这个高度渲染（窗口太矮时按范围裁剪）。
+    ///
+    /// egui 的 TopBottomPanel 把高度存在自己的 PanelState 里。这里每帧先把目标高度写进去再 show；
+    /// show 之后若实际高度与目标不同，只可能是用户拖动了分隔条，于是记录新高度并标记未保存。
+    fn ui_runtime_pane(&mut self, ctx: &egui::Context) {
+        let avail = ctx.available_rect();
+        let total = avail.height();
+        let min_bottom = BOTTOM_PANE_MIN_HEIGHT as f32;
+        let max_bottom = (total - TOP_PANE_MIN_HEIGHT).max(min_bottom);
+        let target = match self.cfg.ui.bottom_pane_height {
+            Some(h) => h as f32,
+            // 没有选中任务时这里只有一行提示，不必给日志留空间，收成一条即可
+            None if self.cfg.selected_job().is_none() => BOTTOM_PANE_IDLE_HEIGHT,
+            None => (total - self.auto_top_height(total)).max(BOTTOM_PANE_MIN_AUTO),
+        }
+        .clamp(min_bottom, max_bottom);
+        ctx.data_mut(|d| {
+            d.insert_persisted(
+                egui::Id::new(RUNTIME_PANE_ID),
+                egui::containers::panel::PanelState {
+                    rect: egui::Rect::from_min_max(
+                        egui::pos2(avail.left(), avail.bottom() - target),
+                        avail.max,
+                    ),
+                },
+            )
         });
-        if measured > 0.0 {
-            self.top_content_height = measured;
+        let margin = egui::Margin { left: 8, right: 8, top: 6, bottom: 8 };
+        let mut panel_height = 0.0;
+        egui::TopBottomPanel::bottom(RUNTIME_PANE_ID)
+            .resizable(true)
+            .frame(
+                egui::Frame::default()
+                    .inner_margin(margin)
+                    .fill(ctx.style().visuals.panel_fill),
+            )
+            .height_range(min_bottom..=max_bottom)
+            .show(ctx, |ui| {
+                // egui 已经按"状态里的高度，或用户拖动分隔条之后的高度"给本面板划好了矩形。
+                // 面板高度以这个矩形为准，而不是 Frame 实际占用的高度：内容没撑满时
+                // Frame 会比面板矮，拿它比较会把"内容变矮"误判成"用户拖动了分隔条"。
+                panel_height = ui.max_rect().height() + margin.sum().y;
+                self.ui_runtime_section(ui);
+                // egui 用内容实际占用的矩形（加上边距）画面板背景：把剩余高度分配掉，
+                // 让内容撑满整个面板，背景才不会比分隔条矮一截。
+                let rest = ui.available_height();
+                if rest > 0.0 {
+                    ui.allocate_space(egui::vec2(ui.available_width(), rest));
+                }
+            });
+        let now = panel_height.round();
+        if (now - target).abs() > 1.5 {
+            let h = (now as u32).clamp(BOTTOM_PANE_MIN_HEIGHT, BOTTOM_PANE_MAX_HEIGHT);
+            if self.cfg.ui.bottom_pane_height != Some(h) {
+                self.cfg.ui.bottom_pane_height = Some(h);
+                self.dirty = true;
+            }
         }
     }
 
@@ -1071,7 +1219,7 @@ impl App {
                             .connection(&job.connection_id)
                             .map(|c| c.name.clone())
                             .unwrap_or_else(|| "（连接已删除）".to_owned());
-                        let (running, status_text, color, sent, failed) =
+                        let (running, status_text, tone, sent, failed) =
                             self.job_runtime_summary(&job.id);
                         let name_color = if is_sel {
                             ui.visuals().selection.stroke.color
@@ -1098,11 +1246,11 @@ impl App {
                             if self.pending_restart.contains(&job.id) {
                                 ui.spinner();
                             }
-                            ui.colored_label(color, status_text);
+                            ui.label(tone.text(ui, status_text));
                         });
                         ui.label(sent.to_string());
                         if failed > 0 {
-                            ui.colored_label(Color32::LIGHT_RED, failed.to_string());
+                            ui.label(Tone::Err.text(ui, failed.to_string()));
                         } else {
                             ui.label(weak("0"));
                         }
@@ -1379,14 +1527,9 @@ impl App {
                     .first()
                     .map(|l| format!(" · {}", util::preview(l, 60)))
                     .unwrap_or_default();
-                RichText::new(format!("报文预览：{text}{first}"))
-                    .small()
-                    .strong()
-                    .color(Color32::LIGHT_GREEN)
+                Tone::Ok.text(ui, format!("报文预览：{text}{first}")).small().strong()
             }
-            Err(e) => RichText::new(format!("报文预览：{e}"))
-                .small()
-                .color(Color32::LIGHT_RED),
+            Err(e) => Tone::Err.text(ui, format!("报文预览：{e}")).small(),
         };
         // 闭包只借用缓存数据，不再借用 self，避免与界面的可变借用冲突
         egui::CollapsingHeader::new(header)
@@ -1394,7 +1537,7 @@ impl App {
             .default_open(false)
             .show(ui, |ui| match &p.result {
                 Err(e) => {
-                    ui.colored_label(Color32::LIGHT_RED, weak_small(e.as_str()));
+                    ui.label(Tone::Err.text(ui, e.as_str()).weak().small());
                 }
                 Ok((count, head)) => {
                     for (i, l) in head.iter().enumerate() {
@@ -1417,13 +1560,36 @@ impl App {
     }
 
     fn ui_runtime_section(&mut self, ui: &mut egui::Ui) {
-        let Some(job) = self.cfg.selected_job().cloned() else {
-            return;
-        };
+        let job = self.cfg.selected_job().cloned();
         ui.horizontal(|ui| {
             ui.heading("运行状态");
-            ui.label(weak(format!("任务「{}」 · Topic {}", job.name, job.topic)));
+            if let Some(job) = &job {
+                ui.label(weak(format!("任务「{}」 · Topic {}", job.name, job.topic)));
+            }
+            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                if self.cfg.ui.bottom_pane_height.is_some() {
+                    // 手动拖过分隔条后才出现，点击后回到自动高度
+                    let resp = ui
+                        .small_button("恢复自动高度")
+                        .on_hover_text("不再使用手动高度：有选中任务时按上方内容高度分配，没有任务时收起");
+                    if resp.clicked() {
+                        self.cfg.ui.bottom_pane_height = None;
+                        self.dirty = true;
+                    }
+                } else {
+                    ui.label(weak_small("拖动本区域上边线可调整高度"));
+                }
+            });
         });
+        let Some(job) = job else {
+            ui.add_space(6.0);
+            ui.label(weak(if self.cfg.jobs.is_empty() {
+                "还没有任务。在上方创建任务并启动后，这里会显示发送进度、最近报文和运行日志。"
+            } else {
+                "在上方选中一个任务后，这里会显示它的发送进度、最近报文和运行日志。"
+            }));
+            return;
+        };
         let Some(rt) = self.runtimes.get(&job.id) else {
             ui.label(weak(
                 "任务尚未启动过。启动后这里会显示发送进度、最近报文和运行日志。",
@@ -1432,15 +1598,15 @@ impl App {
         };
         let s = rt.snapshot();
         let running = rt.is_running();
-        let (text, color) = if running {
-            ("运行中", Color32::LIGHT_GREEN)
+        let (text, tone) = if running {
+            ("运行中", Tone::Ok)
         } else if s.fatal {
-            ("异常停止", Color32::LIGHT_RED)
+            ("异常停止", Tone::Err)
         } else {
-            ("已停止", Color32::GRAY)
+            ("已停止", Tone::Muted)
         };
         ui.horizontal_wrapped(|ui| {
-            ui.colored_label(color, RichText::new(text).strong().size(16.0));
+            ui.label(tone.text(ui, text).strong().size(16.0));
             if let Some(t) = s.started_at {
                 ui.label(format!("开始 {}", util::format_time(t)));
             }
@@ -1462,7 +1628,7 @@ impl App {
             ui.separator();
             ui.label("失败");
             if s.failed > 0 {
-                ui.colored_label(Color32::LIGHT_RED, s.failed.to_string());
+                ui.label(Tone::Err.text(ui, s.failed.to_string()).strong());
             } else {
                 ui.strong("0");
             }
@@ -1485,11 +1651,9 @@ impl App {
         }
         if let Some(e) = &s.last_error {
             ui.horizontal(|ui| {
-                ui.colored_label(Color32::LIGHT_RED, "最近错误");
-                ui.add(
-                    egui::Label::new(RichText::new(e).small().color(Color32::LIGHT_RED)).truncate(),
-                )
-                .on_hover_text(e.as_str());
+                ui.label(Tone::Err.text(ui, "最近错误"));
+                ui.add(egui::Label::new(Tone::Err.text(ui, e.as_str()).small()).truncate())
+                    .on_hover_text(e.as_str());
             });
         }
         ui.add_space(4.0);
@@ -1502,8 +1666,9 @@ impl App {
         });
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.style_mut().override_font_id = Some(egui::FontId::monospace(12.5));
-            // 占满下半部分剩余高度（留出少量边距），但不小于 96px
-            let log_height = (ui.available_height() - 4.0).max(96.0);
+            // 正好占满下半部分剩余高度，但不小于 96px。不要留空隙：内容比面板矮时
+            // 分隔条和面板背景之间会露出一条底色。
+            let log_height = ui.available_height().max(96.0);
             egui::ScrollArea::vertical()
                 .id_salt(("job_log", &job.id))
                 .min_scrolled_height(96.0)
@@ -1524,7 +1689,7 @@ impl App {
                                     RichText::new(line.message.as_str())
                                         .small()
                                         .monospace()
-                                        .color(level_color(line.level)),
+                                        .color(level_tone(line.level).color(ui)),
                                 )
                                 .wrap(),
                             );
@@ -1654,17 +1819,17 @@ impl App {
                 } else if let Some(r) = &dlg.test_result {
                     match r {
                         Ok(m) => {
-                            let resp = ui.colored_label(Color32::LIGHT_GREEN, m.as_str());
+                            let resp = ui.label(Tone::Ok.text(ui, m.as_str()));
                             resp.on_hover_text(m.as_str());
                         }
                         Err(e) => {
-                            ui.colored_label(Color32::LIGHT_RED, e.as_str());
+                            ui.label(Tone::Err.text(ui, e.as_str()));
                         }
                     }
                 }
             });
             if let Some(e) = &dlg.error {
-                ui.colored_label(Color32::LIGHT_RED, e.as_str());
+                ui.label(Tone::Err.text(ui, e.as_str()));
             }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -1752,7 +1917,7 @@ impl App {
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     if ui
-                        .button(RichText::new("删除").strong().color(Color32::LIGHT_RED))
+                        .button(Tone::Err.text(ui, "删除").strong())
                         .clicked()
                     {
                         yes = true;
@@ -1794,13 +1959,7 @@ impl App {
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.set_max_width(520.0);
-                    ui.label(
-                        RichText::new(msg).color(if is_err {
-                            Color32::LIGHT_RED
-                        } else {
-                            Color32::LIGHT_GREEN
-                        }),
-                    );
+                    ui.label(Tone::text(if is_err { Tone::Err } else { Tone::Ok }, ui, msg));
                 });
             });
     }
@@ -1971,5 +2130,231 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// 两个连接、各一个任务的配置；选中 A / 任务 A。
+    fn two_connection_config() -> PathBuf {
+        let path = std::env::temp_dir().join(format!("mq-mock-hub-test-{}.json", config::new_id()));
+        std::fs::write(
+            &path,
+            r#"{
+  "version": 1,
+  "connections": [
+    {"id": "c1", "name": "连接 A", "kind": "kafka",
+     "kafka": {"brokers": "127.0.0.1:1", "security_protocol": "plaintext"}},
+    {"id": "c2", "name": "连接 B", "kind": "kafka",
+     "kafka": {"brokers": "127.0.0.1:2", "security_protocol": "plaintext"}}
+  ],
+  "jobs": [
+    {"id": "j1", "name": "任务 A", "connection_id": "c1", "data_file": "", "topic": "a",
+     "interval": "1s", "auto_start": false},
+    {"id": "j2", "name": "任务 B", "connection_id": "c2", "data_file": "", "topic": "b",
+     "interval": "1s", "auto_start": false}
+  ],
+  "selected_connection_id": "c1",
+  "selected_job_id": "j1"
+}"#,
+        )
+        .unwrap();
+        path
+    }
+
+    fn bottom_pane_height(h: &Harness<'_, App>) -> f32 {
+        egui::containers::panel::PanelState::load(&h.ctx, egui::Id::new(RUNTIME_PANE_ID))
+            .expect("下半部分面板应该已经渲染过")
+            .rect
+            .height()
+    }
+
+    /// 回归测试：顶栏的主题下拉必须同时改变 egui 的实际主题和配置里的偏好。
+    #[test]
+    fn theme_combo_switches_theme_and_records_preference() {
+        let cfg_path = empty_config();
+        let mut app = App::init(Some(cfg_path.clone()));
+        app.conn_dialog = None;
+        let mut harness = harness(app);
+        harness.step();
+        assert_eq!(harness.state().cfg.ui.theme, ThemeMode::System);
+        assert!(!harness.state().dirty, "初始状态不应有未保存修改");
+
+        // egui 的 ComboBox 按钮在 AccessKit 里没有 label，只有 ComboBox 角色，按角色找它
+        fn combo<'a>(h: &'a Harness<'_, App>) -> egui_kittest::Node<'a> {
+            h.query_by_role(egui::accesskit::Role::ComboBox)
+                .expect("顶栏应有主题下拉框")
+        }
+        // 跟随系统时 kittest 环境没有系统主题，egui 回退到深色
+        for (pick, mode, theme) in [
+            ("深色", ThemeMode::Dark, egui::Theme::Dark),
+            ("浅色", ThemeMode::Light, egui::Theme::Light),
+            ("跟随系统", ThemeMode::System, egui::Theme::Dark),
+        ] {
+            combo(&harness).click();
+            harness.step();
+            harness.get_by_label(pick).click();
+            harness.run_steps(2);
+            assert_eq!(harness.state().cfg.ui.theme, mode, "选择后配置应更新");
+            assert_eq!(harness.ctx.theme(), theme, "选择后 egui 主题应立即生效");
+            assert!(harness.state().dirty, "切换主题应标记为未保存");
+        }
+
+        let _ = std::fs::remove_file(&cfg_path);
+    }
+
+    /// 回归测试：拖动上下分栏之间的分隔条，下半部分高度随之变化并被记住；
+    /// 点「恢复自动高度」后回到按内容自适应。
+    #[test]
+    fn dragging_pane_separator_resizes_and_remembers_bottom_pane() {
+        let path = two_connection_config();
+        let mut app = App::init(Some(path.clone()));
+        app.conn_dialog = None;
+        let mut harness = harness(app);
+        harness.run_steps(4);
+        assert_eq!(harness.state().cfg.ui.bottom_pane_height, None, "默认应是自适应高度");
+        assert!(!has_label(&harness, "恢复自动高度"), "没拖过分隔条时不应出现恢复按钮");
+
+        let auto_height = bottom_pane_height(&harness);
+        let heading_before = harness.query_by_label("运行状态").unwrap().rect();
+
+        // 分隔条在下半部分面板的上边线上；egui 的分隔条只响应 drag、没有 AccessKit 节点，
+        // 所以按 PanelState 里的矩形注入指针事件来模拟拖动。
+        let state =
+            egui::containers::panel::PanelState::load(&harness.ctx, egui::Id::new(RUNTIME_PANE_ID))
+            .unwrap();
+        let (x, y) = (state.rect.center().x, state.rect.top());
+        let pointer = |y: f32, pressed: Option<bool>| match pressed {
+            None => egui::Event::PointerMoved(egui::pos2(x, y)),
+            Some(p) => egui::Event::PointerButton {
+                pos: egui::pos2(x, y),
+                button: egui::PointerButton::Primary,
+                pressed: p,
+                modifiers: egui::Modifiers::NONE,
+            },
+        };
+        harness.input_mut().events.push(pointer(y, None));
+        harness.step();
+        harness.input_mut().events.push(pointer(y, Some(true)));
+        harness.step();
+        harness.input_mut().events.push(pointer(y - 120.0, None));
+        harness.step();
+        harness.input_mut().events.push(pointer(y - 120.0, Some(false)));
+        harness.step();
+        harness.run_steps(3);
+
+        let dragged = bottom_pane_height(&harness);
+        assert!(
+            (dragged - (auto_height + 120.0)).abs() < 4.0,
+            "向上拖 120px 后下半部分应变高：之前 {auto_height}，现在 {dragged}"
+        );
+        let saved = harness.state().cfg.ui.bottom_pane_height.expect("拖动后应记住高度");
+        assert!((saved as f32 - dragged).abs() < 2.0, "记住的高度应与实际高度一致：{saved} vs {dragged}");
+        assert!(harness.state().dirty, "拖动分隔条应标记为未保存");
+        let heading_after = harness.query_by_label("运行状态").unwrap().rect();
+        assert!(
+            heading_after.top() < heading_before.top() - 100.0,
+            "「运行状态」标题应随分隔条上移：之前 {:?}，现在 {:?}",
+            heading_before,
+            heading_after
+        );
+        assert!(has_label(&harness, "恢复自动高度"), "手动调整后应出现恢复按钮");
+        // 再多跑几帧，高度不应漂移
+        harness.run_steps(3);
+        assert!((bottom_pane_height(&harness) - dragged).abs() < 2.0, "高度在后续帧应保持稳定");
+
+        harness.get_by_label("恢复自动高度").click();
+        harness.run_steps(4);
+        assert_eq!(harness.state().cfg.ui.bottom_pane_height, None, "点恢复后应回到自适应");
+        assert!(
+            (bottom_pane_height(&harness) - auto_height).abs() < 4.0,
+            "恢复后高度应回到自适应值"
+        );
+        assert!(!has_label(&harness, "恢复自动高度"));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 配置文件里保存的分栏高度在启动时直接生效（不依赖用户再拖一次）。
+    #[test]
+    fn saved_bottom_pane_height_is_applied_on_startup() {
+        let path = two_connection_config();
+        let mut cfg = AppConfig::load(&path).0;
+        cfg.ui.bottom_pane_height = Some(200);
+        cfg.save(&path).unwrap();
+
+        let mut app = App::init(Some(path.clone()));
+        app.conn_dialog = None;
+        let mut harness = harness(app);
+        harness.run_steps(4);
+        let h = bottom_pane_height(&harness);
+        assert!((h - 200.0).abs() < 2.0, "保存的高度 200 应在启动时生效，实际 {h}");
+        assert_eq!(harness.state().cfg.ui.bottom_pane_height, Some(200));
+        assert!(!harness.state().dirty, "按配置渲染不应产生未保存修改");
+        assert!(has_label(&harness, "恢复自动高度"));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 回归测试：任务有运行记录（出现日志区）后，自动模式不能把"内容没撑满面板"
+    /// 误判成"用户拖动了分隔条"。
+    ///
+    /// 旧实现拿 Frame 实际占用的高度当面板高度，而日志区总比面板矮几像素，于是每帧都
+    /// 被记成一次"拖动"：面板每帧缩小几像素直到最小值，并悄悄变成手动模式。
+    #[test]
+    fn runtime_log_does_not_turn_auto_height_into_manual() {
+        let path = two_connection_config();
+        let mut app = App::init(Some(path.clone()));
+        app.runtimes.insert("j1".into(), JobHandle::failed("无法连接到 Kafka".into()));
+        // 和真实程序一样装上中文字体：字号变化后内容高度带小数，最容易暴露这类误差
+        let mut harness = harness(app);
+        crate::fonts::install_cjk_font(&harness.ctx);
+        App::apply_styles(&harness.ctx);
+
+        let mut heights = Vec::new();
+        for _ in 0..40 {
+            harness.step();
+            heights.push(bottom_pane_height(&harness));
+        }
+        // 布局稳定之后高度不能再变
+        let settled = &heights[20..];
+        assert!(
+            settled.iter().all(|h| (h - settled[0]).abs() < 1.0),
+            "自动模式下面板高度应当稳定，实际 {heights:?}"
+        );
+        assert_eq!(
+            harness.state().cfg.ui.bottom_pane_height,
+            None,
+            "没有用户操作时不应被记成手动高度"
+        );
+        assert!(!harness.state().dirty, "没有用户操作时不应出现未保存修改");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 没有选中任务时，自动模式只给下半部分留一条空闲高度；
+    /// 拖过分隔条之后同样可以点「恢复自动高度」回到这条高度。
+    #[test]
+    fn idle_bottom_pane_is_compact_and_restorable() {
+        let cfg_path = empty_config();
+        let mut app = App::init(Some(cfg_path.clone()));
+        app.conn_dialog = None;
+        let mut harness = harness(app);
+        harness.step();
+        let h = bottom_pane_height(&harness);
+        assert!(
+            (h - BOTTOM_PANE_IDLE_HEIGHT).abs() < 2.0,
+            "无任务时下半部分应收成一条，实际 {h}"
+        );
+        assert!(!has_label(&harness, "恢复自动高度"));
+
+        harness.state_mut().cfg.ui.bottom_pane_height = Some(260);
+        harness.step();
+        assert!((bottom_pane_height(&harness) - 260.0).abs() < 2.0);
+        assert!(has_label(&harness, "恢复自动高度"), "无任务时也要能恢复自动高度");
+
+        harness.get_by_label("恢复自动高度").click();
+        harness.run();
+        assert_eq!(harness.state().cfg.ui.bottom_pane_height, None);
+        assert!((bottom_pane_height(&harness) - BOTTOM_PANE_IDLE_HEIGHT).abs() < 2.0);
+
+        let _ = std::fs::remove_file(&cfg_path);
     }
 }

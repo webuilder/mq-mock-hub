@@ -274,6 +274,60 @@ pub struct MockJob {
     pub auto_start: bool,
 }
 
+// ---------------------------------------------------------------------------
+// 界面偏好
+// ---------------------------------------------------------------------------
+
+/// 界面主题。
+///
+/// 变体顺序有要求：serde 的 `#[serde(other)]` 只能标在最后一个变体上，
+/// 它让配置文件里无法识别的主题值回退为「跟随系统」，而不是整个配置加载失败。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    Light,
+    Dark,
+    /// 跟随操作系统（桌面端系统切换深浅色时自动跟随）
+    #[default]
+    #[serde(other)]
+    System,
+}
+
+impl ThemeMode {
+    pub const ALL: [ThemeMode; 3] = [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemeMode::System => "跟随系统",
+            ThemeMode::Light => "浅色",
+            ThemeMode::Dark => "深色",
+        }
+    }
+}
+
+/// 主区域上下分栏高度下限/上限（逻辑像素），超出范围的值在 normalize() 时裁剪。
+pub const BOTTOM_PANE_MIN_HEIGHT: u32 = 120;
+pub const BOTTOM_PANE_MAX_HEIGHT: u32 = 4000;
+
+/// 界面偏好设置（随配置文件保存）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiPrefs {
+    pub theme: ThemeMode,
+    /// 下半部分（运行状态 + 日志）的高度。None 表示尚未手动拖动过分隔条，按内容自适应。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bottom_pane_height: Option<u32>,
+}
+
+impl UiPrefs {
+    /// 修正越界的分栏高度。
+    pub fn normalize(&mut self) {
+        if let Some(h) = self.bottom_pane_height {
+            self.bottom_pane_height = Some(h.clamp(BOTTOM_PANE_MIN_HEIGHT, BOTTOM_PANE_MAX_HEIGHT));
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default = "default_version")]
@@ -286,6 +340,9 @@ pub struct AppConfig {
     pub selected_connection_id: Option<String>,
     #[serde(default)]
     pub selected_job_id: Option<String>,
+    /// 界面偏好（主题、分栏高度）。旧版本配置文件没有这个字段，按默认值处理。
+    #[serde(default)]
+    pub ui: UiPrefs,
 }
 
 fn default_version() -> u32 {
@@ -310,6 +367,7 @@ impl AppConfig {
             jobs: Vec::new(),
             selected_connection_id: None,
             selected_job_id: None,
+            ui: UiPrefs::default(),
         }
     }
 
@@ -340,6 +398,7 @@ impl AppConfig {
             jobs,
             selected_connection_id: Some(conn.id.clone()),
             selected_job_id,
+            ui: UiPrefs::default(),
         }
     }
 
@@ -377,6 +436,7 @@ impl AppConfig {
                 .or_else(|| self.jobs.first())
                 .map(|j| j.id.clone());
         }
+        self.ui.normalize();
     }
 
     pub fn connection(&self, id: &str) -> Option<&Connection> {
@@ -692,6 +752,68 @@ mod tests {
         let mut normalized = minimal;
         normalized.normalize();
         assert_eq!(normalized.selected_connection_id.as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn ui_prefs_serde_and_normalize() {
+        // 默认值：跟随系统、分栏高度自适应
+        let prefs = UiPrefs::default();
+        assert_eq!(prefs.theme, ThemeMode::System);
+        assert_eq!(prefs.bottom_pane_height, None);
+        assert_eq!(serde_json::to_string(&prefs).unwrap(), r#"{"theme":"system"}"#);
+
+        // 枚举与 JSON 字符串一一对应
+        for (json, mode) in [
+            (r#""system""#, ThemeMode::System),
+            (r#""light""#, ThemeMode::Light),
+            (r#""dark""#, ThemeMode::Dark),
+        ] {
+            assert_eq!(serde_json::to_string(&mode).unwrap(), json);
+            assert_eq!(serde_json::from_str::<ThemeMode>(json).unwrap(), mode);
+        }
+        // 配置文件里的主题值无法识别时回退为跟随系统，而不是整个配置加载失败
+        assert_eq!(
+            serde_json::from_str::<ThemeMode>(r#""sepia""#).unwrap(),
+            ThemeMode::System
+        );
+
+        // 带高度的往返
+        let prefs = UiPrefs {
+            theme: ThemeMode::Dark,
+            bottom_pane_height: Some(480),
+        };
+        assert_eq!(
+            serde_json::to_string(&prefs).unwrap(),
+            r#"{"theme":"dark","bottom_pane_height":480}"#
+        );
+        let back: UiPrefs =
+            serde_json::from_str(r#"{"theme":"dark","bottom_pane_height":480}"#).unwrap();
+        assert_eq!(back, prefs);
+
+        // 旧版本配置（没有 ui 字段）→ 默认值，行为与升级前一致
+        let legacy: AppConfig = serde_json::from_str(
+            r#"{"version":1,"connections":[],"jobs":[],"selected_connection_id":null,"selected_job_id":null}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.ui, UiPrefs::default());
+        // 只有部分字段也能解析
+        let partial: AppConfig =
+            serde_json::from_str(r#"{"connections":[],"ui":{"theme":"light"}}"#).unwrap();
+        assert_eq!(partial.ui, UiPrefs { theme: ThemeMode::Light, bottom_pane_height: None });
+        // 默认不序列化 None，保持配置文件精简
+        assert!(!serde_json::to_string(&AppConfig::new()).unwrap().contains("bottom_pane_height"));
+
+        // normalize 裁剪越界高度
+        let mut cfg = AppConfig::new();
+        cfg.ui.bottom_pane_height = Some(5);
+        cfg.normalize();
+        assert_eq!(cfg.ui.bottom_pane_height, Some(BOTTOM_PANE_MIN_HEIGHT));
+        cfg.ui.bottom_pane_height = Some(999_999);
+        cfg.normalize();
+        assert_eq!(cfg.ui.bottom_pane_height, Some(BOTTOM_PANE_MAX_HEIGHT));
+        cfg.ui.bottom_pane_height = Some(360);
+        cfg.normalize();
+        assert_eq!(cfg.ui.bottom_pane_height, Some(360));
     }
 
     #[test]

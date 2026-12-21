@@ -31,6 +31,7 @@
 - **实时状态**：已发送 / 失败数、当前轮次、下一行、最近报文、最近错误，以及每个任务的运行日志（保留最近 200 条）
 - **自动运行**：任务可勾选「程序启动时自动开始」
 - **配置持久化**：连接与任务全部保存在 JSON 配置文件中，支持打开其它配置、另存为；关闭窗口时自动保存未保存的修改
+- **界面偏好**：主题可跟随系统 / 浅色 / 深色（顶栏右侧随时切换）；下方「运行状态」分栏可拖动上边线调整高度并自动记住，也可一键「恢复自动高度」（自动时按上方内容高度分配，没有选中任务则收成一条）
 - 架构上预留了 MQ 类型枚举（`BrokerKind`），后续可扩展 RocketMQ / RabbitMQ 等
 
 ## 环境要求
@@ -144,7 +145,8 @@ docker compose down -v         # 停止并清除数据
     }
   ],
   "selected_connection_id": "conn-local",
-  "selected_job_id": "job-orders"
+  "selected_job_id": "job-orders",
+  "ui": { "theme": "system" }
 }
 ```
 
@@ -153,6 +155,8 @@ docker compose down -v         # 停止并清除数据
 - `security_protocol`：`plaintext` / `ssl` / `sasl_plaintext` / `sasl_ssl`；SASL 时需要 `sasl`（`mechanism`：`plain` / `scram-sha-256` / `scram-sha-512`）
 - `interval`：`"500ms"` / `"1s"` / `"2s"` / `"5s"`，或自定义 `{"custom":{"millis":300}}`
 - `auto_start`：程序启动或加载该配置时自动开始发送
+- `ui.theme`：`system`（跟随系统）/ `light`（浅色）/ `dark`（深色），省略时跟随系统
+- `ui.bottom_pane_height`：下方「运行状态」分栏的高度（像素）；省略即按内容自适应。在界面上拖动分隔条时会自动写入，点「恢复自动高度」会删除该项
 - 带默认值的字段（`security_protocol`、`interval`、`auto_start`、`version` 等）可以省略
 
 ## 数据文件格式
@@ -211,4 +215,4 @@ git push origin v0.2.0
 - [x] Kafka（PLAINTEXT / SSL / SASL）
 - [ ] RocketMQ
 - [ ] RabbitMQ
-- [ ] 可调的上下分栏、深色主题切换
+- [x] 可调的上下分栏、深色主题切换
