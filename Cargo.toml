@@ -31,8 +31,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-# Windows：把图标和版本信息编译进 exe 资源（其它平台不会用到，build.rs 里有判断）
-[target.'cfg(windows)'.build-dependencies]
+# 把图标和版本信息编译进 exe 资源。必须是无条件的 [build-dependencies]：build.rs 在所有平台都会被编译，
+# 若按 target 门控，macOS / Linux 上编译 build.rs 时会找不到 winresource 而失败；非 Windows 目标由 build.rs 自行跳过
+[build-dependencies]
 winresource = "0.1"
 
 [features]
