@@ -35,11 +35,16 @@
 | 组件 | 说明 |
 | --- | --- |
 | Rust 工具链 | 建议 1.88 或更高（已在 1.100.1 stable-x86_64-pc-windows-msvc 验证） |
-| CMake 3.x + Visual Studio Build Tools（含「使用 C++ 的桌面开发」工作负载） | rdkafka 以 `cmake-build` 特性从源码编译 librdkafka |
+| CMake 3.x（同时装有 Visual Studio 2026 时需 4.1+）+ Visual Studio Build Tools（含「使用 C++ 的桌面开发」工作负载） | rdkafka 以 `cmake-build` 特性从源码编译 librdkafka |
 | Docker Desktop（可选） | 用于一键启动本地 Kafka |
 
-Windows 上如果既安装了 Visual Studio 2026 又使用 CMake < 4.1，cmake crate 会选择 CMake 不认识的 `Visual Studio 18 2026` 生成器导致编译失败。
-仓库里的 `.cargo/config.toml` 已把生成器固定为 `Visual Studio 17 2022`（可用环境变量 CMAKE_GENERATOR 覆盖）。
+Windows 上如果既安装了 Visual Studio 2026 又使用 CMake < 4.1，cmake crate 会自动选择 CMake 不认识的 `Visual Studio 18 2026` 生成器导致编译失败。
+解决办法二选一：升级 CMake 到 4.1+；或在**用户级** `~/.cargo/config.toml` 中把生成器固定为本机已安装的 VS 版本（不要写进仓库，否则在只装有 VS 2026 的机器 / CI 上会失败）：
+
+```toml
+[env]
+CMAKE_GENERATOR = { value = "Visual Studio 17 2022", force = false }
+```
 
 ## 构建与运行
 
