@@ -2145,20 +2145,22 @@ impl App {
                 if dlg.testing {
                     ui.spinner();
                     ui.label(weak("正在连接…"));
-                } else if let Some(r) = &dlg.test_result {
-                    match r {
-                        Ok(m) => {
-                            let resp = ui.label(Tone::Ok.text(ui, m.as_str()));
-                            resp.on_hover_text(m.as_str());
-                        }
-                        Err(e) => {
-                            ui.label(Tone::Err.text(ui, e.as_str()));
-                        }
-                    }
                 }
             });
+            // 测试结果和校验错误各自单独成行并自动换行。对话框按内容自适应大小，
+            // 放在 horizontal 里的普通 label 不换行：topic 一多，一整行文字会把窗口撑到
+            // 屏幕外，右下角的「保存」按钮就点不到了。
+            if !dlg.testing {
+                if let Some(r) = &dlg.test_result {
+                    let (tone, text) = match r {
+                        Ok(m) => (Tone::Ok, m.as_str()),
+                        Err(e) => (Tone::Err, e.as_str()),
+                    };
+                    ui.add(egui::Label::new(tone.text(ui, text)).wrap());
+                }
+            }
             if let Some(e) = &dlg.error {
-                ui.label(Tone::Err.text(ui, e.as_str()));
+                ui.add(egui::Label::new(Tone::Err.text(ui, e.as_str())).wrap());
             }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -2368,6 +2370,38 @@ mod tests {
             has_label(&harness, "保存"),
             "重新打开的对话框必须显示完整表单，而不是只剩标题栏"
         );
+
+        let _ = std::fs::remove_file(&cfg_path);
+    }
+
+    /// 回归测试：测试连接成功后返回的文字很长（topic 很多）时，对话框不能被撑宽到屏幕外。
+    ///
+    /// 旧实现把测试结果放在 horizontal 布局里的普通 label 上（不换行），而对话框按内容
+    /// 自适应大小，一行几千像素的文字会把窗口撑宽，右下角的「保存」按钮被挤到屏幕外点不到。
+    #[test]
+    fn long_test_result_does_not_widen_connection_dialog() {
+        let cfg_path = empty_config();
+        let mut app = App::init(Some(cfg_path.clone()));
+        let topics = (1..=8)
+            .map(|i| format!("some-very-long-topic-name-number-{i:03}-with-suffix"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        app.conn_dialog.as_mut().unwrap().test_result = Some(Ok(format!(
+            "连接成功：1 个 broker（localhost:9092），200 个 topic：{topics} …"
+        )));
+        let mut harness = harness(app);
+        harness.run();
+
+        let screen = harness.ctx.screen_rect();
+        let rect = egui::AreaState::load(&harness.ctx, egui::Id::new("conn_dialog"))
+            .expect("对话框应仍然打开")
+            .rect();
+        assert!(
+            rect.left() >= screen.left() && rect.right() <= screen.right(),
+            "对话框横向超出屏幕（保存按钮会点不到）：对话框 {rect:?}，屏幕 {screen:?}"
+        );
+        assert!(rect.width() < 650.0, "对话框被测试结果撑宽到 {}px", rect.width());
+        assert!(has_label(&harness, "保存"), "保存按钮应仍然可见");
 
         let _ = std::fs::remove_file(&cfg_path);
     }
