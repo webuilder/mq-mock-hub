@@ -1,6 +1,6 @@
 [package]
 name = "mq-mock-hub"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 description = "向 MQ（Kafka / RabbitMQ）按固定间隔发送 mock 报文的桌面工具"
 readme = "README.md"
