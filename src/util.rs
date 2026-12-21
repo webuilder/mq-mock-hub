@@ -54,7 +54,12 @@ pub fn open_in_file_manager(path: &Path) {
         }
         #[cfg(target_os = "macos")]
         {
-            let _ = std::process::Command::new("open").arg(&path).spawn();
+            // 目录：在 Finder 中打开；文件：在 Finder 中定位（对应 Windows 的 explorer /select,）
+            if path.is_dir() {
+                let _ = std::process::Command::new("open").arg(&path).spawn();
+            } else {
+                let _ = std::process::Command::new("open").arg("-R").arg(&path).spawn();
+            }
         }
         #[cfg(all(unix, not(target_os = "macos")))]
         {

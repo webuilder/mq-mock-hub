@@ -1,6 +1,9 @@
 name: Release
 
-# 推送 v* 格式的标签（如 v0.1.0）时触发：在 Windows 上编译、测试、打包，并创建 GitHub Release
+# 推送 v* 格式的标签（如 v0.1.0）时触发：
+#   build-windows  在 Windows 上编译、测试、打包
+#   build-macos    在 macOS 上分别原生编译 Apple Silicon 与 Intel 两个架构
+#   release        用 lipo 合并为 macOS 通用二进制并打成 .app、冒烟启动，然后把全部产物发布到 GitHub Release
 on:
   push:
     tags:
@@ -16,6 +19,7 @@ jobs:
   build-windows:
     name: Build Windows x64
     runs-on: windows-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
 
@@ -75,46 +79,286 @@ jobs:
         run: |
           $tag = "${{ github.ref_name }}"
           $dir = "mq-mock-hub-$tag-windows-x64"
-          $zip = "$dir.zip"
           New-Item -ItemType Directory -Path $dir | Out-Null
           Copy-Item target/release/mq-mock-hub.exe $dir/
           Copy-Item sample-data $dir/ -Recurse
           Copy-Item README.md, LICENSE, docker-compose.yml $dir/
-          Compress-Archive -Path $dir -DestinationPath $zip
+          Compress-Archive -Path $dir -DestinationPath "$dir.zip"
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Move-Item "$dir.zip" dist/
+          Copy-Item target/release/mq-mock-hub.exe dist/
+          Get-ChildItem dist | Format-Table Name, Length -AutoSize
 
-          $lines = @()
-          foreach ($f in @($zip, "target/release/mq-mock-hub.exe")) {
-            $h = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
-            $name = Split-Path $f -Leaf
-            $lines += "$h  $name"
-            Write-Host "$name  $h  $((Get-Item $f).Length) bytes"
-          }
-          Set-Content -Path SHA256SUMS.txt -Value ($lines -join "`n") -NoNewline
-          Get-Content SHA256SUMS.txt
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: dist/
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15        # Apple Silicon
+            target: aarch64-apple-darwin
+            arch: arm64
+          - runner: macos-15-intel  # Intel
+            target: x86_64-apple-darwin
+            arch: x86_64
+    env:
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
+      # 最低支持 macOS 11 Big Sur（也是 Apple Silicon 的最低系统版本）
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add "$CARGO_BUILD_TARGET"
+
+      - name: Environment info
+        shell: bash
+        run: |
+          sw_vers
+          echo "host=$(uname -m) target=$CARGO_BUILD_TARGET deployment=$MACOSX_DEPLOYMENT_TARGET"
+          xcode-select -p
+          cmake --version | head -1
+          cargo --version
+          rustc --version --verbose
+          echo "--- CJK font candidates on this macOS ---"
+          for f in \
+            "/System/Library/Fonts/Hiragino Sans GB.ttc" \
+            "/System/Library/Fonts/PingFang.ttc" \
+            "/System/Library/Fonts/STHeiti Light.ttc" \
+            "/System/Library/Fonts/STHeiti Medium.ttc" \
+            "/System/Library/Fonts/Supplemental/Songti.ttc" \
+            "/Library/Fonts/Arial Unicode.ttf" \
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"; do
+            if [ -f "$f" ]; then printf '  %10s bytes  %s\n' "$(stat -f %z "$f")" "$f"; else echo "  (missing)         $f"; fi
+          done
+
+      - name: Build
+        shell: bash
+        run: |
+          cargo build --release --locked 2>&1 | tee build.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            echo "::error title=cargo build failed (exit code $status), see the log above::"
+            exit "$status"
+          fi
+
+      - name: Test
+        shell: bash
+        run: |
+          cargo test --release --locked 2>&1 | tee test.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            echo "::error title=cargo test failed (exit code $status), see the log above::"
+            exit "$status"
+          fi
+
+      - name: Check binary portability
+        shell: bash
+        run: |
+          bin="target/$CARGO_BUILD_TARGET/release/mq-mock-hub"
+          lipo -info "$bin"
+          echo "--- linked libraries ---"
+          otool -L "$bin"
+          echo "--- build version ---"
+          vtool -show-build "$bin" 2>/dev/null | grep -E 'platform|minos' || otool -l "$bin" | grep -E 'minos|sdk' | head -4
+          # 只能依赖系统库：链接了 Homebrew / rpath 库的话，在没装同样环境的 Mac 上起不来
+          if otool -L "$bin" | grep -E '^[[:space:]]*(/usr/local|/opt/homebrew|@rpath|@executable_path|@loader_path)'; then
+            echo "::error title=non-system dynamic library::binary depends on Homebrew or rpath libraries and will not run on other Macs"
+            exit 1
+          fi
+
+      # upload-artifact 不保留可执行位，先打成 tar
+      - name: Archive binary
+        shell: bash
+        run: |
+          mkdir -p out
+          tar czf "out/mq-mock-hub-${{ matrix.arch }}.tar.gz" -C "target/$CARGO_BUILD_TARGET/release" mq-mock-hub
+          ls -la out
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}
+          path: out/
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-macos]
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Build macOS app bundle (universal)
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          echo "version=$version"
+          app="MQ Mock Hub.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" /tmp/mq-mock-hub/arm64 /tmp/mq-mock-hub/x86_64
+          tar xzf artifacts/macos-arm64/mq-mock-hub-arm64.tar.gz -C /tmp/mq-mock-hub/arm64
+          tar xzf artifacts/macos-x86_64/mq-mock-hub-x86_64.tar.gz -C /tmp/mq-mock-hub/x86_64
+
+          # 合成通用二进制（Apple Silicon + Intel）
+          lipo -create -output "$app/Contents/MacOS/mq-mock-hub" /tmp/mq-mock-hub/arm64/mq-mock-hub /tmp/mq-mock-hub/x86_64/mq-mock-hub
+          chmod 755 "$app/Contents/MacOS/mq-mock-hub"
+          lipo -info "$app/Contents/MacOS/mq-mock-hub"
+
+          cp -R sample-data "$app/Contents/Resources/sample-data"
+          cat > "$app/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>CFBundleDevelopmentRegion</key>
+              <string>en</string>
+              <key>CFBundleExecutable</key>
+              <string>mq-mock-hub</string>
+              <key>CFBundleIdentifier</key>
+              <string>io.github.webuilder.mq-mock-hub</string>
+              <key>CFBundleInfoDictionaryVersion</key>
+              <string>6.0</string>
+              <key>CFBundleName</key>
+              <string>MQ Mock Hub</string>
+              <key>CFBundleDisplayName</key>
+              <string>MQ Mock Hub</string>
+              <key>CFBundlePackageType</key>
+              <string>APPL</string>
+              <key>CFBundleShortVersionString</key>
+              <string>${version}</string>
+              <key>CFBundleVersion</key>
+              <string>${version}</string>
+              <key>LSMinimumSystemVersion</key>
+              <string>11.0</string>
+              <key>LSApplicationCategoryType</key>
+              <string>public.app-category.developer-tools</string>
+              <key>NSHighResolutionCapable</key>
+              <true/>
+              <key>NSPrincipalClass</key>
+              <string>NSApplication</string>
+          </dict>
+          </plist>
+          EOF
+          plutil -lint "$app/Contents/Info.plist"
+
+          # 没有Apple开发者证书，只能做 ad-hoc 签名（Apple Silicon 上未签名的二进制无法运行）；Gatekeeper 仍会在首次打开时拦截
+          xattr -cr "$app"
+          codesign --force --sign - --timestamp=none "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+
+      - name: Smoke test (launch app, wait for initialization, quit)
+        shell: bash
+        run: |
+          set -uo pipefail
+          app="MQ Mock Hub.app"
+          cfg="$HOME/Library/Application Support/mq-mock-hub/config.json"
+          rm -f "$cfg"
+          "$app/Contents/MacOS/mq-mock-hub" > smoke.log 2>&1 &
+          pid=$!
+          ok=0
+          # App::new 只会在 eframe 成功创建窗口之后执行，并写出默认配置；配置出现即说明窗口创建成功
+          for i in $(seq 1 40); do
+            if [ -f "$cfg" ]; then ok=1; break; fi
+            if ! kill -0 "$pid" 2>/dev/null; then break; fi
+            sleep 1
+          done
+          echo "--- app stderr ---"; cat smoke.log || true
+          if [ "$ok" -ne 1 ]; then
+            echo "::error title=smoke test failed::app did not finish initialization (config.json was not written)"
+            kill "$pid" 2>/dev/null || true
+            exit 1
+          fi
+          sleep 2
+          if ! kill -0 "$pid" 2>/dev/null; then
+            echo "::error title=smoke test failed::app exited within 2 seconds after initialization"
+            exit 1
+          fi
+          kill "$pid" 2>/dev/null || true
+          wait "$pid" 2>/dev/null || true
+          echo "--- seeded config ---"; cat "$cfg"
+          echo "smoke test OK"
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          stage="mq-mock-hub-$tag-macos-universal"
+          rm -rf "$stage" dist
+          mkdir -p "$stage" dist
+          mv "MQ Mock Hub.app" "$stage/"
+          cp README.md LICENSE docker-compose.yml "$stage/"
+          # ditto 打 zip 会保留可执行位（Windows 侧的 Compress-Archive 会丢）
+          ditto -c -k --keepParent "$stage" "dist/$stage.zip"
+          cp artifacts/windows-x64/* dist/
+          (cd dist && shasum -a 256 *.zip *.exe > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+          echo "--- zip round trip (executable bit must survive) ---"
+          rm -rf /tmp/mq-mock-hub/zipcheck && mkdir -p /tmp/mq-mock-hub/zipcheck
+          ditto -x -k "dist/$stage.zip" /tmp/mq-mock-hub/zipcheck
+          test -x "/tmp/mq-mock-hub/zipcheck/$stage/MQ Mock Hub.app/Contents/MacOS/mq-mock-hub"
+          codesign --verify --deep --strict "/tmp/mq-mock-hub/zipcheck/$stage/MQ Mock Hub.app"
+          echo "zip round trip OK"
+          ls -la dist
 
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           name: MQ Mock Hub ${{ github.ref_name }}
+          fail_on_unmatched_files: true
           files: |
-            mq-mock-hub-*-windows-x64.zip
-            target/release/mq-mock-hub.exe
-            SHA256SUMS.txt
+            dist/mq-mock-hub-*-windows-x64.zip
+            dist/mq-mock-hub-*-macos-universal.zip
+            dist/mq-mock-hub.exe
+            dist/SHA256SUMS.txt
           body: |
             ## 下载
 
             | 文件 | 说明 |
             | --- | --- |
-            | `mq-mock-hub-${{ github.ref_name }}-windows-x64.zip` | **推荐**：含 `mq-mock-hub.exe`、`sample-data/` 示例数据、README 和 `docker-compose.yml`，解压后双击 exe 即可运行 |
-            | `mq-mock-hub.exe` | 单文件程序（不含示例数据） |
+            | `mq-mock-hub-${{ github.ref_name }}-windows-x64.zip` | **Windows 10 / 11 x64**：含 `mq-mock-hub.exe`、`sample-data/` 示例数据、README 和 `docker-compose.yml`，解压后双击 exe 即可运行 |
+            | `mq-mock-hub-${{ github.ref_name }}-macos-universal.zip` | **macOS 11 及更高**（Apple Silicon / Intel 通用）：含 `MQ Mock Hub.app`（示例数据已内嵌）、README 和 `docker-compose.yml`，解压后拖到「应用程序」文件夹 |
+            | `mq-mock-hub.exe` | Windows 单文件程序（不含示例数据） |
             | `SHA256SUMS.txt` | SHA-256 校验和 |
+
+            ## Windows
+
+            1. 解压 zip，双击 `mq-mock-hub.exe`
+            2. 若提示缺少 `VCRUNTIME140.dll`，安装一次 [Microsoft Visual C++ 2015-2022 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe)
+
+            ## macOS
+
+            1. 解压后把 `MQ Mock Hub.app` 拖到「应用程序」文件夹，双击打开
+            2. 本程序没有 Apple 开发者证书，首次打开 macOS 会提示「无法验证…」：打开「系统设置 → 隐私与安全性」，在「安全性」下点击「仍要打开」；或在终端执行一次 `xattr -cr "/Applications/MQ Mock Hub.app"`
+            3. 没有 Kafka 的话（需已安装 Docker Desktop）在解压目录执行 `docker compose up -d` 即可启动一个本地单节点 Kafka
 
             ## 使用
 
-            1. 解压 zip，双击 `mq-mock-hub.exe`（Windows 10 / 11 x64，无需安装）
-            2. 若提示缺少 `VCRUNTIME140.dll`，安装一次 [Microsoft Visual C++ 2015-2022 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe)
-            3. 首次启动会自动创建「本地 Kafka (Docker)」连接和示例任务；没有 Kafka 的话（需已安装 Docker Desktop）在解压目录执行 `docker compose up -d` 即可启动一个本地单节点 Kafka
-            4. 在任务列表点「启动」即开始按设定间隔向 topic 发送报文
+            1. 首次启动会自动创建「本地 Kafka (Docker)」连接和示例任务
+            2. 在任务列表点「启动」即开始按设定间隔向 topic 发送报文
 
             > 发布包仅启用 PLAINTEXT / SASL_PLAINTEXT。需要 SSL / SASL_SSL 请克隆仓库后用 `cargo build --release --features kafka-ssl` 自行编译。
 

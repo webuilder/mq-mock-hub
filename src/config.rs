@@ -563,6 +563,10 @@ fn find_sample_data() -> Option<PathBuf> {
         candidates.push(cwd.join(&rel));
     }
     if let Ok(exe) = std::env::current_exe() {
+        // macOS .app 包：可执行文件在 Contents/MacOS/，示例数据放在 Contents/Resources/
+        if let Some(mac_dir) = exe.parent() {
+            candidates.push(mac_dir.join("..").join("Resources").join(&rel));
+        }
         let mut dir = exe.parent();
         for _ in 0..4 {
             if let Some(d) = dir {

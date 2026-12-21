@@ -11,14 +11,16 @@
 
 | 文件 | 说明 |
 | --- | --- |
-| `mq-mock-hub-vX.Y.Z-windows-x64.zip` | **推荐**。含 `mq-mock-hub.exe`、`sample-data/` 示例数据、README 和 `docker-compose.yml`，解压后双击 exe 即可运行 |
-| `mq-mock-hub.exe` | 单文件程序，不含示例数据 |
+| `mq-mock-hub-vX.Y.Z-windows-x64.zip` | **Windows 推荐**。含 `mq-mock-hub.exe`、`sample-data/` 示例数据、README 和 `docker-compose.yml`，解压后双击 exe 即可运行 |
+| `mq-mock-hub-vX.Y.Z-macos-universal.zip` | **macOS 推荐**（Apple Silicon 与 Intel 通用）。含 `MQ Mock Hub.app`（示例数据已内嵌）、README 和 `docker-compose.yml`，解压后拖到「应用程序」即可 |
+| `mq-mock-hub.exe` | Windows 单文件程序，不含示例数据 |
 | `SHA256SUMS.txt` | 产物 SHA-256 校验和 |
 
-- 支持 Windows 10 / 11 x64；配置保存在 `%APPDATA%\mq-mock-hub\config.json`，不写注册表，删除该文件即可重置
-- 若启动时提示缺少 `VCRUNTIME140.dll`，安装一次 [Microsoft Visual C++ 2015-2022 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe) 即可
+- 支持 Windows 10 / 11 x64 和 macOS 11 及更高版本；配置保存在用户配置目录（Windows：`%APPDATA%\mq-mock-hub\config.json`，macOS：`~/Library/Application Support/mq-mock-hub/config.json`），不写注册表，删除该文件即可重置
+- Windows 上若启动时提示缺少 `VCRUNTIME140.dll`，安装一次 [Microsoft Visual C++ 2015-2022 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe) 即可
+- macOS 上首次打开会提示「无法验证“MQ Mock Hub”」（本程序没有 Apple 开发者证书）：打开「系统设置 → 隐私与安全性」，在「安全性」下点击「仍要打开」；或在终端执行一次 `xattr -cr "/Applications/MQ Mock Hub.app"`
 - 发布包默认只启用 PLAINTEXT / SASL_PLAINTEXT；需要 SSL / SASL_SSL 请用 `--features kafka-ssl` 自行编译
-- 手头没有 Kafka？zip 内自带 `docker-compose.yml`，在解压目录执行 `docker compose up -d` 即可启动一个本地单节点 Kafka（见下文「启动本地 Kafka（Docker）」）
+- 手头没有 Kafka？解压目录自带 `docker-compose.yml`（macOS 在 `.app` 旁边），执行 `docker compose up -d` 即可启动一个本地单节点 Kafka（见下文「启动本地 Kafka（Docker）」）
 
 ## 功能
 
@@ -35,8 +37,9 @@
 
 | 组件 | 说明 |
 | --- | --- |
-| Rust 工具链 | 建议 1.88 或更高（已在 1.100.1 stable-x86_64-pc-windows-msvc 验证） |
-| CMake 3.x（同时装有 Visual Studio 2026 时需 4.1+）+ Visual Studio Build Tools（含「使用 C++ 的桌面开发」工作负载） | rdkafka 以 `cmake-build` 特性从源码编译 librdkafka |
+| Rust 工具链 | 建议 1.88 或更高（已在 1.100.1 stable-x86_64-pc-windows-msvc 验证；发版流程在 Windows 与 macOS 的 GitHub Actions runner 上编译） |
+| Windows：Visual Studio Build Tools（含「使用 C++ 的桌面开发」工作负载）+ CMake 3.x（同时装有 Visual Studio 2026 时需 4.1+） | rdkafka 以 `cmake-build` 特性从源码编译 librdkafka |
+| macOS：Xcode Command Line Tools（`xcode-select --install`）+ CMake（`brew install cmake`） | 同上 |
 | Docker Desktop（可选） | 用于一键启动本地 Kafka |
 
 Windows 上如果既安装了 Visual Studio 2026 又使用 CMake < 4.1，cmake crate 会自动选择 CMake 不认识的 `Visual Studio 18 2026` 生成器导致编译失败。
@@ -52,7 +55,7 @@ CMAKE_GENERATOR = { value = "Visual Studio 17 2022", force = false }
 ```powershell
 # 克隆后在本目录执行
 cargo run                       # 开发运行（debug）
-cargo build --release           # 发布构建，产物在 target\release\mq-mock-hub.exe
+cargo build --release           # 发布构建，产物在 target\release\mq-mock-hub.exe（macOS 为 target/release/mq-mock-hub）
 
 # 需要 SSL / SASL_SSL 时
 cargo build --release --features kafka-ssl
@@ -184,13 +187,13 @@ src/
 tests/
   kafka_roundtrip.rs   端到端测试（需要本地 Kafka）
 sample-data/           示例数据文件
-.github/workflows/release.yml  标签触发的自动构建与发版
+.github/workflows/release.yml  标签触发的自动构建（Windows + macOS）与发版
 docker-compose.yml     本地 Kafka
 ```
 
 ## 发布新版本
 
-仓库内置 GitHub Actions（`.github/workflows/release.yml`）：推送 `v*` 格式的标签后，会自动在 Windows 上编译、运行测试、打包并创建 GitHub Release。
+仓库内置 GitHub Actions（`.github/workflows/release.yml`）：推送 `v*` 格式的标签后，会自动在 Windows 上编译、运行测试、打包，同时在 macOS 上分别原生编译 Apple Silicon 与 Intel 两个架构、用 `lipo` 合并为通用二进制并打成 `.app`（ad-hoc 签名、冒烟启动一次），最后把全部产物发布到 GitHub Release。
 
 ```powershell
 # 1. 更新 Cargo.toml 的 version（界面标题栏自动跟随）
@@ -199,7 +202,9 @@ git tag v0.2.0
 git push origin v0.2.0
 ```
 
-产物：`mq-mock-hub-<tag>-windows-x64.zip`（exe + sample-data + README + docker-compose.yml）、`mq-mock-hub.exe`、`SHA256SUMS.txt`。
+产物：`mq-mock-hub-<tag>-windows-x64.zip`（exe + sample-data + README + docker-compose.yml）、`mq-mock-hub-<tag>-macos-universal.zip`（`MQ Mock Hub.app` + README + docker-compose.yml）、`mq-mock-hub.exe`、`SHA256SUMS.txt`。
+
+> macOS 产物没有 Apple 开发者证书签名（Developer ID 签名 + 公证需要付费开发者账号），用户首次打开需要在「系统设置 → 隐私与安全性」中点「仍要打开」。
 
 ## 路线图
 
