@@ -1,0 +1,36 @@
+name: Refresh release notes
+
+# 手动运行（Actions → Refresh release notes → Run workflow，填入已发布的标签，如 v0.1.5）：
+# 按 CHANGELOG.md 重新生成该版本的 Release 正文并覆盖，用于修正 / 补写已发版本的更新说明。不重新编译、不碰产物。
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "已发布的标签，如 v0.1.5"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  refresh:
+    name: Rewrite release body
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TAG: ${{ inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Generate release notes
+        run: |
+          bash tools/release-notes.sh "$TAG" release_notes.md
+          echo "--- release_notes.md ---"
+          cat release_notes.md
+
+      - name: Update release
+        run: gh release edit "$TAG" --notes-file release_notes.md

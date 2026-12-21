@@ -23,6 +23,7 @@
 - macOS 上首次打开会提示「无法验证“MQ Mock Hub”」（本程序没有 Apple 开发者证书）：打开「系统设置 → 隐私与安全性」，在「安全性」下点击「仍要打开」；或在终端执行一次 `xattr -cr "/Applications/MQ Mock Hub.app"`
 - Kafka 默认只启用 PLAINTEXT / SASL_PLAINTEXT；需要 SSL / SASL_SSL 请用 `--features kafka-ssl` 自行编译。RabbitMQ 的 AMQPS（TLS）在发布包里默认可用
 - 手头没有消息队列？解压目录自带 `docker-compose.yml`（macOS 在 `.app` 旁边），执行 `docker compose up -d` 即可同时启动一个本地单节点 Kafka 和 RabbitMQ（见下文「启动本地 Kafka / RabbitMQ（Docker）」）
+- 各版本的更新内容见 [CHANGELOG.md](CHANGELOG.md)，Release 页面也会直接写明该版本改了什么
 
 ## 功能
 
@@ -240,22 +241,30 @@ tests/
   rabbitmq_roundtrip.rs  RabbitMQ 端到端测试（需要本地 RabbitMQ）
 assets/                应用图标：icon.ico（exe）、icon-64.png（窗口）、icon-256.png（文档）、macos.iconset（.app）
 tools/make_icon.py     生成上述图标文件（见下文「应用图标」）
+tools/release-notes.sh  从 CHANGELOG.md 截取指定版本的段落，生成 Release 正文
 build.rs               Windows 构建脚本：把图标和版本信息编译进 exe 资源
 sample-data/           示例数据文件
+CHANGELOG.md           更新日志；Release 正文里的「更新内容」就从这里来
 .github/workflows/release.yml  标签触发的自动构建（Windows + macOS）与发版
+.github/workflows/release-notes.yml  手动运行：按 CHANGELOG.md 重写某个已发版本的 Release 正文
 docker-compose.yml     本地 Kafka + RabbitMQ
 ```
 
 ## 发布新版本
 
-仓库内置 GitHub Actions（`.github/workflows/release.yml`）：推送 `v*` 格式的标签后，会自动在 Windows 上编译、运行测试、打包，同时在 macOS 上分别原生编译 Apple Silicon 与 Intel 两个架构、用 `lipo` 合并为通用二进制并打成 `.app`（ad-hoc 签名、冒烟启动一次），最后把全部产物发布到 GitHub Release。
+仓库内置 GitHub Actions（`.github/workflows/release.yml`）：推送 `v*` 格式的标签后，先检查 `CHANGELOG.md` 里有没有该版本的段落（没有就直接失败，不会白等编译），再自动在 Windows 上编译、运行测试、打包，同时在 macOS 上分别原生编译 Apple Silicon 与 Intel 两个架构、用 `lipo` 合并为通用二进制并打成 `.app`（ad-hoc 签名、冒烟启动一次），最后把全部产物发布到 GitHub Release。
 
 ```powershell
-# 1. 更新 Cargo.toml 的 version（界面标题栏自动跟随）
-# 2. 提交后打标签并推送
+# 1. 把 CHANGELOG.md 的「## [未发布]」改名为「## [v0.2.0] - YYYY-MM-DD」，并在最上方补一个新的空「未发布」段落
+# 2. 更新 Cargo.toml 的 version（界面标题栏自动跟随）
+# 3. 提交后打标签并推送
 git tag v0.2.0
 git push origin v0.2.0
 ```
+
+Release 正文由 `tools/release-notes.sh` 生成：开头是 `CHANGELOG.md` 中该版本的更新内容和与上一版本的提交对比链接，后面是下载 / 使用说明，用户不必再点 Changelog 链接。本机预览：`bash tools/release-notes.sh v0.2.0`（输出到 `release_notes.md`）。
+
+已发版本的更新说明要修正时：改好 `CHANGELOG.md` 后，在 Actions 页面手动运行「Refresh release notes」（`.github/workflows/release-notes.yml`）并填入标签，只会重写 Release 正文，不重新编译、不动产物。
 
 产物：`mq-mock-hub-<tag>-windows-x64.zip`（exe + sample-data + README + docker-compose.yml）、`mq-mock-hub-<tag>-macos-universal.zip`（`MQ Mock Hub.app` + README + docker-compose.yml）、`mq-mock-hub.exe`、`SHA256SUMS.txt`。
 

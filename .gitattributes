@@ -1,0 +1,2 @@
+# shell 脚本必须保持 LF 行尾，否则在 macOS / Linux runner 上无法执行（仓库其余文本文件在 Windows 上是 CRLF）
+*.sh text eol=lf

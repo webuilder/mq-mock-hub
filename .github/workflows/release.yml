@@ -1,9 +1,13 @@
 name: Release
 
 # 推送 v* 格式的标签（如 v0.1.0）时触发：
+#   changelog      检查 CHANGELOG.md 里有该版本的段落并生成 Release 正文；缺段落时直接失败，不白等编译
 #   build-windows  在 Windows 上编译、测试、打包
 #   build-macos    在 macOS 上分别原生编译 Apple Silicon 与 Intel 两个架构
 #   release        用 lipo 合并为 macOS 通用二进制并打成 .app、冒烟启动，然后把全部产物发布到 GitHub Release
+#
+# Release 正文由 tools/release-notes.sh 生成（CHANGELOG.md 对应版本的更新内容 + 对比链接 + 下载 / 使用说明），
+# 不再使用 GitHub 自动生成的「Full Changelog」链接。
 on:
   push:
     tags:
@@ -16,8 +20,25 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  changelog:
+    name: Check CHANGELOG.md
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # 需要完整历史和全部标签才能找到上一个版本，生成对比链接
+          fetch-depth: 0
+
+      - name: Generate release notes
+        run: |
+          bash tools/release-notes.sh "$GITHUB_REF_NAME" release_notes.md
+          echo "--- release_notes.md ---"
+          cat release_notes.md
+
   build-windows:
     name: Build Windows x64
+    needs: changelog
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
@@ -82,7 +103,7 @@ jobs:
           New-Item -ItemType Directory -Path $dir | Out-Null
           Copy-Item target/release/mq-mock-hub.exe $dir/
           Copy-Item sample-data $dir/ -Recurse
-          Copy-Item README.md, LICENSE, docker-compose.yml $dir/
+          Copy-Item README.md, CHANGELOG.md, LICENSE, docker-compose.yml $dir/
           Compress-Archive -Path $dir -DestinationPath "$dir.zip"
           New-Item -ItemType Directory -Path dist | Out-Null
           Move-Item "$dir.zip" dist/
@@ -98,6 +119,7 @@ jobs:
 
   build-macos:
     name: Build macOS ${{ matrix.arch }}
+    needs: changelog
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
@@ -205,6 +227,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0  # tools/release-notes.sh 需要完整历史和标签来找上一个版本
 
       - name: Download build artifacts
         uses: actions/download-artifact@v4
@@ -316,7 +340,7 @@ jobs:
           rm -rf "$stage" dist
           mkdir -p "$stage" dist
           mv "MQ Mock Hub.app" "$stage/"
-          cp README.md LICENSE docker-compose.yml "$stage/"
+          cp README.md CHANGELOG.md LICENSE docker-compose.yml "$stage/"
           # ditto 打 zip 会保留可执行位（Windows 侧的 Compress-Archive 会丢）
           ditto -c -k --keepParent "$stage" "dist/$stage.zip"
           cp artifacts/windows-x64/* dist/
@@ -330,44 +354,18 @@ jobs:
           echo "zip round trip OK"
           ls -la dist
 
+      # 正文：CHANGELOG.md 中该版本的更新内容 + 与上一版本的对比链接 + 下载 / 使用说明
+      - name: Generate release notes
+        run: bash tools/release-notes.sh "$GITHUB_REF_NAME" release_notes.md
+
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           name: MQ Mock Hub ${{ github.ref_name }}
-          generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
             dist/mq-mock-hub-*-windows-x64.zip
             dist/mq-mock-hub-*-macos-universal.zip
             dist/mq-mock-hub.exe
             dist/SHA256SUMS.txt
-          body: |
-            ## 下载
-
-            | 文件 | 说明 |
-            | --- | --- |
-            | `mq-mock-hub-${{ github.ref_name }}-windows-x64.zip` | **Windows 10 / 11 x64**：含 `mq-mock-hub.exe`、`sample-data/` 示例数据、README 和 `docker-compose.yml`，解压后双击 exe 即可运行 |
-            | `mq-mock-hub-${{ github.ref_name }}-macos-universal.zip` | **macOS 11 及更高**（Apple Silicon / Intel 通用）：含 `MQ Mock Hub.app`（示例数据已内嵌）、README 和 `docker-compose.yml`，解压后拖到「应用程序」文件夹 |
-            | `mq-mock-hub.exe` | Windows 单文件程序（不含示例数据） |
-            | `SHA256SUMS.txt` | SHA-256 校验和 |
-
-            ## Windows
-
-            1. 解压 zip，双击 `mq-mock-hub.exe`
-            2. 若提示缺少 `VCRUNTIME140.dll`，安装一次 [Microsoft Visual C++ 2015-2022 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe)
-
-            ## macOS
-
-            1. 解压后把 `MQ Mock Hub.app` 拖到「应用程序」文件夹，双击打开
-            2. 本程序没有 Apple 开发者证书，首次打开 macOS 会提示「无法验证…」：打开「系统设置 → 隐私与安全性」，在「安全性」下点击「仍要打开」；或在终端执行一次 `xattr -cr "/Applications/MQ Mock Hub.app"`
-            3. 没有消息队列的话（需已安装 Docker Desktop）在解压目录执行 `docker compose up -d` 即可同时启动本地单节点 Kafka 和 RabbitMQ（RabbitMQ 管理界面 http://localhost:15672，guest / guest）
-
-            ## 使用
-
-            1. 首次启动会自动创建「本地 Kafka (Docker)」连接和示例任务
-            2. 在任务列表点「启动」即开始按设定间隔向 topic 发送报文
-            3. 用 RabbitMQ 的话：新建连接时选「RabbitMQ」（Docker 版填主机 localhost、账号 guest / guest），任务里 Routing Key 填队列名，保持勾选「自动声明队列」即可
-
-            > Kafka 默认仅启用 PLAINTEXT / SASL_PLAINTEXT。需要 SSL / SASL_SSL 请克隆仓库后用 `cargo build --release --features kafka-ssl` 自行编译；RabbitMQ 的 AMQPS（TLS）在发布包里默认可用。
-
-            完整说明见 [README](https://github.com/webuilder/mq-mock-hub#readme)。
+          body_path: release_notes.md
