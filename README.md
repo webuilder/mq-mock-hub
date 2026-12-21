@@ -5,6 +5,20 @@
 
 ![界面截图](docs/screenshot.png)
 
+## 下载运行（免编译）
+
+到 [Releases](https://github.com/webuilder/mq-mock-hub/releases) 下载最新版本，无需安装 Rust 或 Kafka 客户端：
+
+| 文件 | 说明 |
+| --- | --- |
+| `mq-mock-hub-vX.Y.Z-windows-x64.zip` | **推荐**。含 `mq-mock-hub.exe`、`sample-data/` 示例数据和 README，解压后双击 exe 即可运行 |
+| `mq-mock-hub.exe` | 单文件程序，不含示例数据 |
+| `SHA256SUMS.txt` | 产物 SHA-256 校验和 |
+
+- 支持 Windows 10 / 11 x64；配置保存在 `%APPDATA%\mq-mock-hub\config.json`，不写注册表，删除该文件即可重置
+- 若启动时提示缺少 `VCRUNTIME140.dll`，安装一次 [Microsoft Visual C++ 2015-2022 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe) 即可
+- 发布包默认只启用 PLAINTEXT / SASL_PLAINTEXT；需要 SSL / SASL_SSL 请用 `--features kafka-ssl` 自行编译
+
 ## 功能
 
 - **多连接**：可创建多个 Kafka 连接（broker 列表、PLAINTEXT / SSL / SASL_PLAINTEXT / SASL_SSL、SASL 账号密码），支持「测试连接」和刷新 Topic 列表
@@ -71,8 +85,8 @@ docker compose down -v         # 停止并清除数据
 
 ## 配置文件
 
-默认位置：`%APPDATA%mq-mock-hubconfig.json`（Windows；其它系统为用户配置目录下的 `mq-mock-hub/config.json`）。
-也可以把配置文件路径作为第一个命令行参数传入：`mq-mock-hub.exe D:democonfig.json`。
+默认位置：`%APPDATA%\mq-mock-hub\config.json`（Windows；其它系统为用户配置目录下的 `mq-mock-hub/config.json`）。
+也可以把配置文件路径作为第一个命令行参数传入：`mq-mock-hub.exe D:\demo\config.json`。
 
 配置文件损坏时会把原文件备份为 `config.bak-时间戳.json` 并回退到默认配置。
 
@@ -164,8 +178,22 @@ src/
 tests/
   kafka_roundtrip.rs   端到端测试（需要本地 Kafka）
 sample-data/           示例数据文件
+.github/workflows/release.yml  标签触发的自动构建与发版
 docker-compose.yml     本地 Kafka
 ```
+
+## 发布新版本
+
+仓库内置 GitHub Actions（`.github/workflows/release.yml`）：推送 `v*` 格式的标签后，会自动在 Windows 上编译、运行测试、打包并创建 GitHub Release。
+
+```powershell
+# 1. 更新 Cargo.toml 的 version（界面标题栏自动跟随）
+# 2. 提交后打标签并推送
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+产物：`mq-mock-hub-<tag>-windows-x64.zip`（exe + sample-data + README）、`mq-mock-hub.exe`、`SHA256SUMS.txt`。
 
 ## 路线图
 

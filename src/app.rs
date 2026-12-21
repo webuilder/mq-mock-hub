@@ -779,7 +779,7 @@ impl App {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new("MQ Mock Hub").strong().size(20.0));
-            ui.label(weak_small("v0.1.0 · Kafka"));
+            ui.label(weak_small(format!("v{} · Kafka", env!("CARGO_PKG_VERSION"))));
             ui.separator();
             if ui.button("打开配置…").clicked() {
                 self.pick_and_load_config();

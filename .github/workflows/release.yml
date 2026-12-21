@@ -1,0 +1,82 @@
+name: Release
+
+# 推送 v* 格式的标签（如 v0.1.0）时触发：在 Windows 上编译、测试、打包，并创建 GitHub Release
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    name: Build Windows x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Test
+        run: cargo test --release --locked
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $dir = "mq-mock-hub-$tag-windows-x64"
+          $zip = "$dir.zip"
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          Copy-Item target/release/mq-mock-hub.exe $dir/
+          Copy-Item sample-data $dir/ -Recurse
+          Copy-Item README.md, LICENSE $dir/
+          Compress-Archive -Path $dir -DestinationPath $zip
+
+          $lines = @()
+          foreach ($f in @($zip, "target/release/mq-mock-hub.exe")) {
+            $h = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
+            $name = Split-Path $f -Leaf
+            $lines += "$h  $name"
+            Write-Host "$name  $h  $((Get-Item $f).Length) bytes"
+          }
+          Set-Content -Path SHA256SUMS.txt -Value ($lines -join "`n") -NoNewline
+          Get-Content SHA256SUMS.txt
+
+      - name: Upload to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: MQ Mock Hub ${{ github.ref_name }}
+          files: |
+            mq-mock-hub-*-windows-x64.zip
+            target/release/mq-mock-hub.exe
+            SHA256SUMS.txt
+          body: |
+            ## 下载
+
+            | 文件 | 说明 |
+            | --- | --- |
+            | `mq-mock-hub-${{ github.ref_name }}-windows-x64.zip` | **推荐**：含 `mq-mock-hub.exe`、`sample-data/` 示例数据和 README，解压后双击 exe 即可运行 |
+            | `mq-mock-hub.exe` | 单文件程序（不含示例数据） |
+            | `SHA256SUMS.txt` | SHA-256 校验和 |
+
+            ## 使用
+
+            1. 解压 zip，双击 `mq-mock-hub.exe`（Windows 10 / 11 x64，无需安装）
+            2. 若提示缺少 `VCRUNTIME140.dll`，安装一次 [Microsoft Visual C++ 2015-2022 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe)
+            3. 首次启动会自动创建「本地 Kafka (Docker)」连接和示例任务；没有 Kafka 的话可在仓库目录执行 `docker compose up -d` 启动一个
+            4. 在任务列表点「启动」即开始按设定间隔向 topic 发送报文
+
+            > 发布包仅启用 PLAINTEXT / SASL_PLAINTEXT。需要 SSL / SASL_SSL 请克隆仓库后用 `cargo build --release --features kafka-ssl` 自行编译。
+
+            完整说明见 [README](https://github.com/webuilder/mq-mock-hub#readme)。
