@@ -28,7 +28,7 @@ const TOP_PANE_MIN_HEIGHT: f32 = 240.0;
 /// 自适应模式下半部分（运行状态 + 日志）的最小高度，保证日志始终有足够显示空间
 const BOTTOM_PANE_MIN_AUTO: f32 = 320.0;
 /// 自动模式下没有选中任务时下半部分的高度（此时只有一行提示，不需要给日志留空间）
-const BOTTOM_PANE_IDLE_HEIGHT: f32 = 150.0;
+const BOTTOM_PANE_IDLE_HEIGHT: f32 = 120.0;
 /// 下半部分面板的 id；egui 把分隔条位置持久化在这个 id 下，每帧由我们写入目标高度
 const RUNTIME_PANE_ID: &str = "runtime_pane";
 /// 截图模式（环境变量 MQ_MOCK_HUB_SCREENSHOT）下，至少运行这么久后才截图
@@ -161,6 +161,116 @@ fn level_tone(level: Level) -> Tone {
     }
 }
 
+/// 页面底色：比分区卡片深一层（浅色主题下是浅灰，深色主题下接近黑），
+/// 让卡片和页面之间有一圈看得出的对比。配色参考 GitHub Primer 的 canvas / border。
+fn page_fill(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgb(0x0d, 0x11, 0x17)
+    } else {
+        Color32::from_rgb(0xf6, 0xf8, 0xfa)
+    }
+}
+
+/// 分区卡片（① 任务列表 / ② 任务配置 / ③ 运行状态）的底色
+fn card_fill(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgb(0x1c, 0x21, 0x28)
+    } else {
+        Color32::from_rgb(0xff, 0xff, 0xff)
+    }
+}
+
+/// 分区卡片的边框
+fn card_stroke(dark: bool) -> egui::Stroke {
+    egui::Stroke::new(
+        1.0_f32,
+        if dark {
+            Color32::from_rgb(0x3d, 0x44, 0x4d)
+        } else {
+            Color32::from_rgb(0xd0, 0xd7, 0xde)
+        },
+    )
+}
+
+/// 强调色：区域序号徽标
+fn accent_color(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgb(0x1f, 0x6f, 0xeb)
+    } else {
+        Color32::from_rgb(0x09, 0x69, 0xda)
+    }
+}
+
+/// 分区卡片：底色 + 边框 + 圆角。Frame 默认只包住内容，
+/// 调用方要在闭包开头调 [`fill_width`] 让卡片占满一行。
+fn card(ui: &egui::Ui) -> egui::Frame {
+    let dark = ui.visuals().dark_mode;
+    egui::Frame::default()
+        .fill(card_fill(dark))
+        .stroke(card_stroke(dark))
+        .corner_radius(8)
+        .inner_margin(12)
+}
+
+fn fill_width(ui: &mut egui::Ui) {
+    ui.set_min_width(ui.available_width());
+}
+
+/// 区域标题行里的序号徽标：强调色圆底 + 白色数字。
+fn step_badge(ui: &mut egui::Ui, step: u32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
+    let radius = rect.height() / 2.0;
+    ui.painter()
+        .rect_filled(rect, radius, accent_color(ui.visuals().dark_mode));
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        step.to_string(),
+        egui::FontId::proportional(14.0),
+        Color32::WHITE,
+    );
+}
+
+/// 分区标题行：左边是「序号徽标 + 标题 + 一句说明」，没有右侧内容。
+///
+/// 序号对应新用户的操作顺序：① 在列表里新建并选中任务 → ② 配置并启动 → ③ 查看运行状态。
+fn section_header(ui: &mut egui::Ui, step: u32, title: &str, desc: &str) {
+    section_header_with_right(ui, step, title, desc, |_| {});
+}
+
+/// 同 [`section_header`]，右侧多一块内容（状态文字或按钮）由 `right` 填充：
+/// 先按自然宽度贴着右边缘排好，左侧的「徽标 + 标题 + 说明」占满剩下的宽度，
+/// 各项都以标题行的中线垂直居中。说明放不下时截断，悬停可看全文。
+fn section_header_with_right(
+    ui: &mut egui::Ui,
+    step: u32,
+    title: &str,
+    desc: &str,
+    right: impl FnOnce(&mut egui::Ui),
+) {
+    // 标题行的高度带：至少放得下 20pt 的标题
+    let band = egui::vec2(ui.available_width(), ui.spacing().interact_size.y.max(28.0));
+    ui.allocate_ui_with_layout(band, Layout::right_to_left(egui::Align::Center), |ui| {
+        // 右到左布局下先放右侧内容，它贴着右边缘；零高度的子区域会被居中放到高度带的中线上
+        ui.allocate_ui_with_layout(
+            egui::Vec2::ZERO,
+            Layout::right_to_left(egui::Align::Center),
+            right,
+        );
+        let left_width = ui.available_width().max(240.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(left_width, 0.0),
+            Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                step_badge(ui, step);
+                ui.heading(title);
+                // 截断标签自带"被截断时悬停显示全文"
+                ui.add(egui::Label::new(weak(desc).size(13.5)).truncate());
+            },
+        );
+    });
+}
+
 fn validate_connection(conn: &Connection) -> Result<(), String> {
     if conn.name.trim().is_empty() {
         return Err("请填写连接名称".to_owned());
@@ -229,6 +339,12 @@ impl App {
             set_text_size(style, egui::TextStyle::Monospace, 13.0);
             set_text_size(style, egui::TextStyle::Heading, 20.0);
             style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+            // 页面底色比分区卡片深一层，让「任务列表 / 任务配置 / 运行状态」三张卡片从页面上浮出来；
+            // 对话框用卡片底色，和分区保持同一种"面板"质感
+            let dark = style.visuals.dark_mode;
+            style.visuals.panel_fill = page_fill(dark);
+            style.visuals.window_fill = card_fill(dark);
+            style.visuals.window_stroke = card_stroke(dark);
         });
     }
 
@@ -1067,9 +1183,15 @@ impl App {
             .auto_shrink([false; 2])
             .show(ui, |ui| {
                 ui.add_space(8.0);
-                self.ui_jobs_section(ui);
-                ui.add_space(14.0);
-                self.ui_job_config_section(ui);
+                card(ui).show(ui, |ui| {
+                    fill_width(ui);
+                    self.ui_jobs_section(ui);
+                });
+                ui.add_space(12.0);
+                card(ui).show(ui, |ui| {
+                    fill_width(ui);
+                    self.ui_job_config_section(ui);
+                });
                 ui.add_space(12.0);
             });
         let measured = out.content_size.y;
@@ -1122,7 +1244,7 @@ impl App {
                 },
             )
         });
-        let margin = egui::Margin { left: 8, right: 8, top: 6, bottom: 8 };
+        let margin = egui::Margin { left: 8, right: 8, top: 4, bottom: 8 };
         let mut panel_height = 0.0;
         egui::TopBottomPanel::bottom(RUNTIME_PANE_ID)
             .resizable(true)
@@ -1137,9 +1259,17 @@ impl App {
                 // 面板高度以这个矩形为准，而不是 Frame 实际占用的高度：内容没撑满时
                 // Frame 会比面板矮，拿它比较会把"内容变矮"误判成"用户拖动了分隔条"。
                 panel_height = ui.max_rect().height() + margin.sum().y;
-                self.ui_runtime_section(ui);
-                // egui 用内容实际占用的矩形（加上边距）画面板背景：把剩余高度分配掉，
-                // 让内容撑满整个面板，背景才不会比分隔条矮一截。
+                card(ui).show(ui, |ui| {
+                    fill_width(ui);
+                    self.ui_runtime_section(ui);
+                    // 让卡片撑满下半部分：区域边界就是卡片边界，不随内容多少变化
+                    let rest = ui.available_height();
+                    if rest > 0.0 {
+                        ui.allocate_space(egui::vec2(ui.available_width(), rest));
+                    }
+                });
+                // egui 用内容实际占用的矩形（加上边距）画面板背景。卡片已经撑满，
+                // 这里只是兜底：万一卡片没占满，也把剩余高度分配掉，背景才不会比分隔条矮一截。
                 let rest = ui.available_height();
                 if rest > 0.0 {
                     ui.allocate_space(egui::vec2(ui.available_width(), rest));
@@ -1156,13 +1286,20 @@ impl App {
     }
 
     fn ui_jobs_section(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.heading("Mock 任务");
-            if let Some(c) = self.cfg.selected_connection() {
-                ui.label(weak(format!("（当前连接：{}）", c.name)));
-            }
-        });
         let jobs: Vec<MockJob> = self.cfg.jobs.clone();
+        let running = self.running_count();
+        // 说明告诉新用户：这张卡片是"当前连接下的任务"，点一行即可选中，下方的配置和状态随之切换
+        let desc = match self.cfg.selected_connection() {
+            Some(c) => format!("当前连接「{}」下的任务，点一行选中它", c.name),
+            None => "先在左侧选择或新建一个 MQ 连接，再在这里创建任务".to_owned(),
+        };
+        section_header_with_right(ui, 1, "Mock 任务", &desc, |ui| {
+            ui.label(weak_small(format!(
+                "共 {} 个任务，{} 个运行中",
+                jobs.len(),
+                running
+            )));
+        });
         ui.horizontal(|ui| {
             if ui.button("+ 新建任务").clicked() {
                 self.create_job();
@@ -1184,13 +1321,6 @@ impl App {
                     }
                 }
             });
-            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(weak_small(format!(
-                    "共 {} 个任务，{} 个运行中",
-                    jobs.len(),
-                    self.running_count()
-                )));
-            });
         });
 
         if jobs.is_empty() {
@@ -1201,82 +1331,86 @@ impl App {
         }
 
         let selected = self.cfg.selected_job_id.clone();
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            egui::Grid::new("jobs_grid")
-                .num_columns(8)
-                .striped(true)
-                .spacing([12.0, 6.0])
-                .min_col_width(48.0)
-                .show(ui, |ui| {
-                    for h in ["任务", "连接", "Topic", "间隔", "状态", "已发送", "失败", "操作"] {
-                        ui.label(RichText::new(h).strong());
+        // 表格直接放在卡片里：卡片本身就有底色和边框，不再套一层分组框
+        egui::Grid::new("jobs_grid")
+            .num_columns(8)
+            .striped(true)
+            .spacing([12.0, 6.0])
+            .min_col_width(48.0)
+            .show(ui, |ui| {
+                for h in ["任务", "连接", "Topic", "间隔", "状态", "已发送", "失败", "操作"] {
+                    ui.label(RichText::new(h).strong());
+                }
+                ui.end_row();
+                for job in &jobs {
+                    let is_sel = Some(&job.id) == selected.as_ref();
+                    let conn_name = self
+                        .cfg
+                        .connection(&job.connection_id)
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| "（连接已删除）".to_owned());
+                    let (running, status_text, tone, sent, failed) =
+                        self.job_runtime_summary(&job.id);
+                    let name_color = if is_sel {
+                        ui.visuals().selection.stroke.color
+                    } else {
+                        ui.visuals().strong_text_color()
+                    };
+                    let resp = ui.add(egui::Button::selectable(
+                        is_sel,
+                        RichText::new(&job.name).strong().color(name_color),
+                    ));
+                    if resp.on_hover_text("点击选中任务，在下方编辑配置").clicked() {
+                        self.cfg.selected_job_id = Some(job.id.clone());
+                        self.dirty = true;
                     }
+                    ui.label(&conn_name);
+                    // 限定最大宽度：truncate 标签在 Grid 的尺寸探测帧里只报告最小宽度，
+                    // 不限宽的话 Topic 列会一直被两侧列挤压
+                    ui.allocate_ui_with_layout(egui::vec2(170.0, 0.0), Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(&job.topic).monospace()).truncate())
+                            .on_hover_text(job.topic.as_str());
+                    });
+                    ui.label(job.interval.label());
+                    ui.horizontal(|ui| {
+                        if self.pending_restart.contains(&job.id) {
+                            ui.spinner();
+                        }
+                        ui.label(tone.text(ui, status_text));
+                    });
+                    ui.label(sent.to_string());
+                    if failed > 0 {
+                        ui.label(Tone::Err.text(ui, failed.to_string()));
+                    } else {
+                        ui.label(weak("0"));
+                    }
+                    ui.horizontal(|ui| {
+                        if running {
+                            if ui.small_button("停止").clicked() {
+                                self.stop_job(&job.id);
+                            }
+                        } else if ui.small_button("启动").clicked() {
+                            self.start_job(&job.id, true);
+                        }
+                        if ui.small_button("删除").clicked() {
+                            self.confirm = Some(Confirm::DeleteJob(job.id.clone()));
+                        }
+                    });
                     ui.end_row();
-                    for job in &jobs {
-                        let is_sel = Some(&job.id) == selected.as_ref();
-                        let conn_name = self
-                            .cfg
-                            .connection(&job.connection_id)
-                            .map(|c| c.name.clone())
-                            .unwrap_or_else(|| "（连接已删除）".to_owned());
-                        let (running, status_text, tone, sent, failed) =
-                            self.job_runtime_summary(&job.id);
-                        let name_color = if is_sel {
-                            ui.visuals().selection.stroke.color
-                        } else {
-                            ui.visuals().strong_text_color()
-                        };
-                        let resp = ui.add(egui::Button::selectable(
-                            is_sel,
-                            RichText::new(&job.name).strong().color(name_color),
-                        ));
-                        if resp.on_hover_text("点击选中任务，在下方编辑配置").clicked() {
-                            self.cfg.selected_job_id = Some(job.id.clone());
-                            self.dirty = true;
-                        }
-                        ui.label(&conn_name);
-                        // 限定最大宽度：truncate 标签在 Grid 的尺寸探测帧里只报告最小宽度，
-                        // 不限宽的话 Topic 列会一直被两侧列挤压
-                        ui.allocate_ui_with_layout(egui::vec2(170.0, 0.0), Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.add(egui::Label::new(RichText::new(&job.topic).monospace()).truncate())
-                                .on_hover_text(job.topic.as_str());
-                        });
-                        ui.label(job.interval.label());
-                        ui.horizontal(|ui| {
-                            if self.pending_restart.contains(&job.id) {
-                                ui.spinner();
-                            }
-                            ui.label(tone.text(ui, status_text));
-                        });
-                        ui.label(sent.to_string());
-                        if failed > 0 {
-                            ui.label(Tone::Err.text(ui, failed.to_string()));
-                        } else {
-                            ui.label(weak("0"));
-                        }
-                        ui.horizontal(|ui| {
-                            if running {
-                                if ui.small_button("停止").clicked() {
-                                    self.stop_job(&job.id);
-                                }
-                            } else if ui.small_button("启动").clicked() {
-                                self.start_job(&job.id, true);
-                            }
-                            if ui.small_button("删除").clicked() {
-                                self.confirm = Some(Confirm::DeleteJob(job.id.clone()));
-                            }
-                        });
-                        ui.end_row();
-                    }
-                });
-        });
+                }
+            });
     }
 
     fn ui_job_config_section(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.heading("任务配置");
-            ui.label(weak_small("运行中的任务需先停止才能修改配置"));
-        });
+        // 说明里带上所选任务的名字，和上方列表的选中行对应起来
+        let desc = match self.cfg.selected_job() {
+            Some(j) if self.is_running(&j.id) => {
+                format!("任务「{}」的文件、Topic 与发送间隔 · 运行中，停止后才能修改", j.name)
+            }
+            Some(j) => format!("任务「{}」的文件、Topic 与发送间隔", j.name),
+            None => "所选任务的文件、Topic 与发送间隔".to_owned(),
+        };
+        section_header(ui, 2, "任务配置", &desc);
         let Some(idx) = self
             .cfg
             .selected_job_id
@@ -1561,25 +1695,27 @@ impl App {
 
     fn ui_runtime_section(&mut self, ui: &mut egui::Ui) {
         let job = self.cfg.selected_job().cloned();
-        ui.horizontal(|ui| {
-            ui.heading("运行状态");
-            if let Some(job) = &job {
-                ui.label(weak(format!("任务「{}」 · Topic {}", job.name, job.topic)));
-            }
-            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                if self.cfg.ui.bottom_pane_height.is_some() {
-                    // 手动拖过分隔条后才出现，点击后回到自动高度
-                    let resp = ui
-                        .small_button("恢复自动高度")
-                        .on_hover_text("不再使用手动高度：有选中任务时按上方内容高度分配，没有任务时收起");
-                    if resp.clicked() {
-                        self.cfg.ui.bottom_pane_height = None;
-                        self.dirty = true;
-                    }
-                } else {
-                    ui.label(weak_small("拖动本区域上边线可调整高度"));
+        let desc = match &job {
+            Some(j) => format!(
+                "任务「{}」· Topic {} 的发送进度、最近报文与日志",
+                j.name, j.topic
+            ),
+            None => "所选任务的发送进度、最近报文与日志".to_owned(),
+        };
+        let manual = self.cfg.ui.bottom_pane_height.is_some();
+        section_header_with_right(ui, 3, "运行状态", &desc, |ui| {
+            if manual {
+                // 手动拖过分隔条后才出现，点击后回到自动高度
+                let resp = ui
+                    .small_button("恢复自动高度")
+                    .on_hover_text("不再使用手动高度：有选中任务时按上方内容高度分配，没有任务时收起");
+                if resp.clicked() {
+                    self.cfg.ui.bottom_pane_height = None;
+                    self.dirty = true;
                 }
-            });
+            } else {
+                ui.label(weak_small("拖动本区域上边线可调整高度"));
+            }
         });
         let Some(job) = job else {
             ui.add_space(6.0);
@@ -1664,7 +1800,9 @@ impl App {
                 runner::MAX_LOG_LINES
             )));
         });
-        egui::Frame::group(ui.style()).show(ui, |ui| {
+        // 日志框用页面底色填充，在卡片里像一个内嵌的控制台
+        let dark = ui.visuals().dark_mode;
+        egui::Frame::group(ui.style()).fill(page_fill(dark)).show(ui, |ui| {
             ui.style_mut().override_font_id = Some(egui::FontId::monospace(12.5));
             // 正好占满下半部分剩余高度，但不小于 96px。不要留空隙：内容比面板矮时
             // 分隔条和面板背景之间会露出一条底色。
@@ -2356,5 +2494,38 @@ mod tests {
         assert!((bottom_pane_height(&harness) - BOTTOM_PANE_IDLE_HEIGHT).abs() < 2.0);
 
         let _ = std::fs::remove_file(&cfg_path);
+    }
+
+    /// 三张卡片的标题旁各有一句说明，并且随所选任务变化：
+    /// 让新用户看懂「列表里选中的任务」就是「下方配置和运行状态对应的任务」。
+    #[test]
+    fn section_headers_follow_selected_job() {
+        let path = two_connection_config();
+        let mut app = App::init(Some(path.clone()));
+        app.conn_dialog = None;
+        let mut harness = harness(app);
+        harness.step();
+        assert!(has_label(&harness, "当前连接「连接 A」下的任务，点一行选中它"));
+        assert!(has_label(&harness, "任务「任务 A」的文件、Topic 与发送间隔"));
+        assert!(has_label(
+            &harness,
+            "任务「任务 A」· Topic a 的发送进度、最近报文与日志"
+        ));
+
+        harness.state_mut().cfg.selected_job_id = Some("j2".into());
+        harness.step();
+        assert!(has_label(&harness, "任务「任务 B」的文件、Topic 与发送间隔"));
+        assert!(has_label(
+            &harness,
+            "任务「任务 B」· Topic b 的发送进度、最近报文与日志"
+        ));
+
+        // 没有选中任务时退回通用说明
+        harness.state_mut().cfg.selected_job_id = None;
+        harness.step();
+        assert!(has_label(&harness, "所选任务的文件、Topic 与发送间隔"));
+        assert!(has_label(&harness, "所选任务的发送进度、最近报文与日志"));
+
+        let _ = std::fs::remove_file(&path);
     }
 }
