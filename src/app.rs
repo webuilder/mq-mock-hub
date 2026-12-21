@@ -919,6 +919,12 @@ impl App {
                     });
                 })
                 .response;
+            // egui::Frame 返回的 response 只带 Sense::hover()，clicked() 永远是 false，
+            // 必须显式加上 Sense::click()，否则连接多于一个时根本无法切换选中。
+            // 行内的标签本身只响应 hover，命中测试会落到整行，所以点在文字上同样生效。
+            let resp = resp
+                .interact(egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
             let resp = if let Some(Err(e)) = &health {
                 resp.on_hover_text(format!("连接测试失败：{e}"))
             } else {
@@ -932,6 +938,8 @@ impl App {
         if let Some(id) = clicked {
             self.select_connection(id);
         }
+        // 切换选中可能就发生在本帧，下面几个按钮要以切换后的选中项为准
+        let selected = self.cfg.selected_connection_id.clone();
 
         ui.add_space(2.0);
         ui.horizontal_wrapped(|ui| {
@@ -1891,5 +1899,77 @@ mod tests {
         assert!(!has_label(&harness, "取消"));
 
         let _ = std::fs::remove_file(&cfg_path);
+    }
+
+    /// 回归测试：左侧有多于一个连接时，点击某一行必须能切换选中项。
+    ///
+    /// 旧实现直接对 egui::Frame::show 的 response 调 clicked()，而该 response 只带
+    /// Sense::hover()，永远不会"被点击"，于是选中项一直停在初始那一个，
+    /// 编辑 / 测试连接 / 刷新 Topic / 删除也都只能作用于它。
+    #[test]
+    fn clicking_connection_row_switches_selection() {
+        let path = std::env::temp_dir().join(format!("mq-mock-hub-test-{}.json", config::new_id()));
+        std::fs::write(
+            &path,
+            r#"{
+  "version": 1,
+  "connections": [
+    {"id": "c1", "name": "连接 A", "kind": "kafka",
+     "kafka": {"brokers": "127.0.0.1:1", "security_protocol": "plaintext"}},
+    {"id": "c2", "name": "连接 B", "kind": "kafka",
+     "kafka": {"brokers": "127.0.0.1:2", "security_protocol": "plaintext"}}
+  ],
+  "jobs": [
+    {"id": "j1", "name": "任务 A", "connection_id": "c1", "data_file": "", "topic": "a",
+     "interval": "1s", "auto_start": false},
+    {"id": "j2", "name": "任务 B", "connection_id": "c2", "data_file": "", "topic": "b",
+     "interval": "1s", "auto_start": false}
+  ],
+  "selected_connection_id": "c1",
+  "selected_job_id": "j1"
+}"#,
+        )
+        .unwrap();
+
+        let app = App::init(Some(path.clone()));
+        assert_eq!(app.cfg.selected_connection_id.as_deref(), Some("c1"));
+
+        fn selection(h: &Harness<'_, App>) -> (Option<String>, Option<String>) {
+            (
+                h.state().cfg.selected_connection_id.clone(),
+                h.state().cfg.selected_job_id.clone(),
+            )
+        }
+
+        /// 任务表格的「连接」列会渲染同名文本，这里取最靠左（侧栏）的那个节点。
+        /// 用 step() 而不是 run()：侧栏的 spinner 每帧都请求重绘，run() 会一直跑到 max_steps。
+        fn click_connection_row(h: &Harness<'_, App>, name: &str) {
+            let row = h
+                .query_all_by_label(name)
+                .min_by(|a, b| a.rect().left().total_cmp(&b.rect().left()))
+                .unwrap_or_else(|| panic!("界面上找不到连接「{name}」"));
+            row.click();
+        }
+
+        let mut harness = harness(app);
+        assert_eq!(selection(&harness), (Some("c1".into()), Some("j1".into())));
+
+        click_connection_row(&harness, "连接 B");
+        harness.step();
+        assert_eq!(
+            selection(&harness),
+            (Some("c2".into()), Some("j2".into())),
+            "点击「连接 B」后应切换选中到 B，并把选中任务切到 B 下的任务"
+        );
+
+        click_connection_row(&harness, "连接 A");
+        harness.step();
+        assert_eq!(
+            selection(&harness),
+            (Some("c1".into()), Some("j1".into())),
+            "再点击「连接 A」应切回 A"
+        );
+
+        let _ = std::fs::remove_file(&path);
     }
 }
