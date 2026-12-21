@@ -79,7 +79,7 @@ jobs:
           New-Item -ItemType Directory -Path $dir | Out-Null
           Copy-Item target/release/mq-mock-hub.exe $dir/
           Copy-Item sample-data $dir/ -Recurse
-          Copy-Item README.md, LICENSE $dir/
+          Copy-Item README.md, LICENSE, docker-compose.yml $dir/
           Compress-Archive -Path $dir -DestinationPath $zip
 
           $lines = @()
@@ -105,7 +105,7 @@ jobs:
 
             | 文件 | 说明 |
             | --- | --- |
-            | `mq-mock-hub-${{ github.ref_name }}-windows-x64.zip` | **推荐**：含 `mq-mock-hub.exe`、`sample-data/` 示例数据和 README，解压后双击 exe 即可运行 |
+            | `mq-mock-hub-${{ github.ref_name }}-windows-x64.zip` | **推荐**：含 `mq-mock-hub.exe`、`sample-data/` 示例数据、README 和 `docker-compose.yml`，解压后双击 exe 即可运行 |
             | `mq-mock-hub.exe` | 单文件程序（不含示例数据） |
             | `SHA256SUMS.txt` | SHA-256 校验和 |
 
@@ -113,7 +113,7 @@ jobs:
 
             1. 解压 zip，双击 `mq-mock-hub.exe`（Windows 10 / 11 x64，无需安装）
             2. 若提示缺少 `VCRUNTIME140.dll`，安装一次 [Microsoft Visual C++ 2015-2022 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe)
-            3. 首次启动会自动创建「本地 Kafka (Docker)」连接和示例任务；没有 Kafka 的话可在仓库目录执行 `docker compose up -d` 启动一个
+            3. 首次启动会自动创建「本地 Kafka (Docker)」连接和示例任务；没有 Kafka 的话（需已安装 Docker Desktop）在解压目录执行 `docker compose up -d` 即可启动一个本地单节点 Kafka
             4. 在任务列表点「启动」即开始按设定间隔向 topic 发送报文
 
             > 发布包仅启用 PLAINTEXT / SASL_PLAINTEXT。需要 SSL / SASL_SSL 请克隆仓库后用 `cargo build --release --features kafka-ssl` 自行编译。

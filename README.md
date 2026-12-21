@@ -11,13 +11,14 @@
 
 | 文件 | 说明 |
 | --- | --- |
-| `mq-mock-hub-vX.Y.Z-windows-x64.zip` | **推荐**。含 `mq-mock-hub.exe`、`sample-data/` 示例数据和 README，解压后双击 exe 即可运行 |
+| `mq-mock-hub-vX.Y.Z-windows-x64.zip` | **推荐**。含 `mq-mock-hub.exe`、`sample-data/` 示例数据、README 和 `docker-compose.yml`，解压后双击 exe 即可运行 |
 | `mq-mock-hub.exe` | 单文件程序，不含示例数据 |
 | `SHA256SUMS.txt` | 产物 SHA-256 校验和 |
 
 - 支持 Windows 10 / 11 x64；配置保存在 `%APPDATA%\mq-mock-hub\config.json`，不写注册表，删除该文件即可重置
 - 若启动时提示缺少 `VCRUNTIME140.dll`，安装一次 [Microsoft Visual C++ 2015-2022 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe) 即可
 - 发布包默认只启用 PLAINTEXT / SASL_PLAINTEXT；需要 SSL / SASL_SSL 请用 `--features kafka-ssl` 自行编译
+- 手头没有 Kafka？zip 内自带 `docker-compose.yml`，在解压目录执行 `docker compose up -d` 即可启动一个本地单节点 Kafka（见下文「启动本地 Kafka（Docker）」）
 
 ## 功能
 
@@ -63,7 +64,7 @@ cargo build --release --features kafka-ssl
 
 ## 启动本地 Kafka（Docker）
 
-仓库自带 `docker-compose.yml`（apache/kafka 3.9，KRaft 单节点，无需 ZooKeeper，Topic 不存在时自动创建）：
+仓库自带 `docker-compose.yml`（apache/kafka 3.9，KRaft 单节点，无需 ZooKeeper，Topic 不存在时自动创建；Release 的 zip 中也包含此文件）：
 
 ```powershell
 docker compose up -d                                   # 启动，宿主机地址 localhost:9092
@@ -198,7 +199,7 @@ git tag v0.2.0
 git push origin v0.2.0
 ```
 
-产物：`mq-mock-hub-<tag>-windows-x64.zip`（exe + sample-data + README）、`mq-mock-hub.exe`、`SHA256SUMS.txt`。
+产物：`mq-mock-hub-<tag>-windows-x64.zip`（exe + sample-data + README + docker-compose.yml）、`mq-mock-hub.exe`、`SHA256SUMS.txt`。
 
 ## 路线图
 
