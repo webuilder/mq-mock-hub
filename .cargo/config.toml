@@ -1,6 +1,0 @@
-# 编译 librdkafka（rdkafka cmake-build）时使用的 CMake 生成器。
-# 同时安装了 Visual Studio 2026 与 CMake < 4.1 时，cmake crate 会自动选择
-# "Visual Studio 18 2026"，而旧版 CMake 不认识该生成器；这里固定为 VS 2022。
-# 如需改用其它生成器，可在环境中设置 CMAKE_GENERATOR 覆盖（force = false）。
-[env]
-CMAKE_GENERATOR = { value = "Visual Studio 17 2022", force = false }
