@@ -328,6 +328,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           name: MQ Mock Hub ${{ github.ref_name }}
+          generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
             dist/mq-mock-hub-*-windows-x64.zip
