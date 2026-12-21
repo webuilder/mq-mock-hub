@@ -1,5 +1,7 @@
 # MQ Mock Hub
 
+<img src="assets/icon-256.png" alt="MQ Mock Hub 图标" width="128" height="128" align="right" />
+
 用 Rust（egui / eframe）编写的桌面工具：从文本文件读取 mock 报文（每行一条），按固定间隔逐行循环发送到消息队列。
 支持配置多个 MQ 连接、每个连接下配置多个 mock 任务，所有配置以 JSON 保存。初版支持 **Kafka**（基于 librdkafka）。
 
@@ -188,9 +190,13 @@ src/
   kafka.rs    librdkafka 客户端配置、同步生产者、元数据探测
   runner.rs   任务发送线程与运行状态、数据文件读取
   fonts.rs    中文字体加载（跟随系统）
+  icon.rs     应用图标：窗口标题栏 / 任务栏图标（Windows 用 exe 内嵌 ico 的各尺寸帧）
   util.rs     文本预览、时间格式化、PNG 编码、panic 记录
 tests/
   kafka_roundtrip.rs   端到端测试（需要本地 Kafka）
+assets/                应用图标：icon.ico（exe）、icon-64.png（窗口）、icon-256.png（文档）、macos.iconset（.app）
+tools/make_icon.py     生成上述图标文件（见下文「应用图标」）
+build.rs               Windows 构建脚本：把图标和版本信息编译进 exe 资源
 sample-data/           示例数据文件
 .github/workflows/release.yml  标签触发的自动构建（Windows + macOS）与发版
 docker-compose.yml     本地 Kafka
@@ -210,6 +216,24 @@ git push origin v0.2.0
 产物：`mq-mock-hub-<tag>-windows-x64.zip`（exe + sample-data + README + docker-compose.yml）、`mq-mock-hub-<tag>-macos-universal.zip`（`MQ Mock Hub.app` + README + docker-compose.yml）、`mq-mock-hub.exe`、`SHA256SUMS.txt`。
 
 > macOS 产物没有 Apple 开发者证书签名（Developer ID 签名 + 公证需要付费开发者账号），用户首次打开需要在「系统设置 → 隐私与安全性」中点「仍要打开」。
+
+## 应用图标
+
+图标源文件在 `assets/`，由 `tools/make_icon.py` 生成（图形是「MQ」字标 + 三个由淡到实的报文块和发送箭头，底板为渐变圆角方块；16 / 24px 的小尺寸帧只保留 MQ 字标，保证标题栏下清晰可辨）。各平台的使用方式：
+
+| 文件 | 用途 |
+| --- | --- |
+| `assets/icon.ico` | Windows exe 文件图标（16 ~ 256px 共 7 个尺寸），由 `build.rs` 在编译时嵌入 exe；运行时窗口标题栏 / 任务栏也直接用它里面的 16 / 32px 帧 |
+| `assets/icon-64.png` | 窗口图标（编译期内嵌，作为各平台的通用后备） |
+| `assets/macos.iconset/` | macOS `.app` 的 Dock / Finder 图标，发版流程里用 `iconutil` 转成 `AppIcon.icns` |
+| `assets/icon-256.png` | README / 文档展示 |
+
+修改设计后重新生成（需要 Python 3 + Pillow + numpy；MQ 字标用 Windows 自带的 Segoe UI Black，其它系统可用环境变量 `MQ_ICON_FONT` 指定一个粗黑字体文件）：
+
+```powershell
+pip install pillow numpy
+python tools/make_icon.py --preview   # 重新生成 assets/，并在 %TEMP%\mq-mock-hub-icon 输出多尺寸预览图
+```
 
 ## 路线图
 

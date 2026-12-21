@@ -228,6 +228,10 @@ jobs:
           lipo -info "$app/Contents/MacOS/mq-mock-hub"
 
           cp -R sample-data "$app/Contents/Resources/sample-data"
+
+          # Dock / Finder 图标：仓库里的 iconset（tools/make_icon.py 生成）转成 .icns，再在 Info.plist 里声明
+          iconutil -c icns assets/macos.iconset -o "$app/Contents/Resources/AppIcon.icns"
+          ls -la "$app/Contents/Resources"
           cat > "$app/Contents/Info.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -239,6 +243,8 @@ jobs:
               <string>mq-mock-hub</string>
               <key>CFBundleIdentifier</key>
               <string>io.github.webuilder.mq-mock-hub</string>
+              <key>CFBundleIconFile</key>
+              <string>AppIcon</string>
               <key>CFBundleInfoDictionaryVersion</key>
               <string>6.0</string>
               <key>CFBundleName</key>
