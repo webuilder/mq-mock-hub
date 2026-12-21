@@ -2,10 +2,10 @@
 name = "mq-mock-hub"
 version = "0.1.4"
 edition = "2021"
-description = "向 MQ（初版支持 Kafka）按固定间隔发送 mock 报文的桌面工具"
+description = "向 MQ（Kafka / RabbitMQ）按固定间隔发送 mock 报文的桌面工具"
 readme = "README.md"
 license = "MIT"
-keywords = ["kafka", "mock", "egui", "gui"]
+keywords = ["kafka", "rabbitmq", "amqp", "mock", "egui", "gui"]
 categories = ["development-tools"]
 
 [dependencies]
@@ -20,6 +20,18 @@ dirs = "6"
 chrono = "0.4"
 # 解码内嵌的 PNG 窗口图标（assets/icon-64.png）
 image = { version = "0.25", default-features = false, features = ["png"] }
+
+# RabbitMQ 客户端（AMQP 0-9-1）。TLS 用 rustls 的 ring 后端（纯 Rust，Windows 上不需要 NASM / OpenSSL），
+# 证书校验交给操作系统（Windows schannel / macOS Security / Linux 系统证书），所以 amqps 可以无条件支持。
+# 不要用 lapin 默认的 rustls 特性：它会启用 aws-lc-rs，Windows 上编译需要 NASM，CI 和用户机器上都可能失败。
+lapin = { version = "4", default-features = false, features = ["tokio", "rustls--ring", "rustls-platform-verifier"] }
+# lapin 的 IO 线程和网络 / 心跳定时器需要 tokio 运行时驱动
+tokio = { version = "1", features = ["rt", "time", "net"] }
+# RabbitMQ 管理接口（HTTP，用于刷新队列列表）；同样只用 ring 后端 + 平台证书校验
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "platform-verifier", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
+# 管理接口的 Basic 认证头
+base64 = "0.22"
 
 # Windows：用 exe 里嵌入的 ico 各尺寸原图设置窗口图标（比 winit 把一张图缩放到 16px 更清晰）
 [target.'cfg(windows)'.dependencies]

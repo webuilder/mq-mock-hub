@@ -1,13 +1,21 @@
-# 本地单节点 Kafka（KRaft 模式，无需 ZooKeeper），用于开发 / 测试 mq-mock-hub。
+# 本地单节点 Kafka（KRaft 模式，无需 ZooKeeper）和 RabbitMQ（含管理界面），
+# 用于开发 / 测试 mq-mock-hub。
 #
 #   启动:  docker compose up -d
 #   停止:  docker compose down          （加 -v 可同时清除数据卷）
 #
-# 宿主机访问地址: localhost:9092（Topic 不存在时自动创建）。
+# 宿主机访问地址:
+#   Kafka     localhost:9092（Topic 不存在时自动创建）
+#   RabbitMQ  amqp://localhost:5672，账号 guest / guest，vhost "/"
+#             管理界面 http://localhost:15672（guest / guest），mq-mock-hub 用它刷新队列列表
 #
 # 注意: apache/kafka 镜像在 KRaft 合并模式（broker,controller）下，
 # advertised.listeners 必须同时包含 CONTROLLER 条目，否则 Kafka 会回退到
 # listeners 里的 0.0.0.0 并报错 "nonroutable meta-address 0.0.0.0"。
+#
+# 注意: 本机已经装有 RabbitMQ（5672 / 15672 被占用）时，把 rabbitmq 的端口映射改成
+# 例如 "5673:5672" 和 "15673:15672"，并在 mq-mock-hub 的连接配置里
+# 填端口 5673、管理接口地址 http://localhost:15673。
 services:
   kafka:
     image: apache/kafka:3.9.0
@@ -31,3 +39,15 @@ services:
       KAFKA_NUM_PARTITIONS: 1
       KAFKA_LOG_DIRS: /tmp/kafka-logs
       CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
+
+  rabbitmq:
+    image: rabbitmq:3-management
+    container_name: mq-mock-hub-rabbitmq
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+
+volumes:
+  rabbitmq-data:

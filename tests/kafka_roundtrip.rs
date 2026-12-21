@@ -28,6 +28,7 @@ fn kafka_roundtrip() {
             security_protocol: SecurityProtocol::Plaintext,
             sasl: None,
         },
+        rabbitmq: Default::default(),
     };
     let job = MockJob {
         id: "job-1".to_owned(),
@@ -35,6 +36,8 @@ fn kafka_roundtrip() {
         connection_id: conn.id.clone(),
         data_file: data_file.to_owned(),
         topic: topic.clone(),
+        exchange: String::new(),
+        auto_declare: true,
         interval: Interval::HalfSecond,
         auto_start: false,
     };

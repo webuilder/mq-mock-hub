@@ -16,21 +16,60 @@ pub const CONFIG_VERSION: u32 = 1;
 // 连接
 // ---------------------------------------------------------------------------
 
-/// MQ 类型。初版只支持 Kafka，后续可扩展 RocketMQ / RabbitMQ / Pulsar 等。
+/// MQ 类型。目前支持 Kafka 与 RabbitMQ，后续可扩展 RocketMQ / Pulsar 等。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BrokerKind {
     Kafka,
+    #[serde(rename = "rabbitmq")]
+    RabbitMq,
 }
 
 impl BrokerKind {
     pub fn label(self) -> &'static str {
         match self {
             BrokerKind::Kafka => "Kafka",
+            BrokerKind::RabbitMq => "RabbitMQ",
         }
     }
 
-    pub const ALL: &'static [BrokerKind] = &[BrokerKind::Kafka];
+    /// 报文发往的目标在界面上叫什么：Kafka 是 Topic，RabbitMQ 是 Routing Key。
+    pub fn target_label(self) -> &'static str {
+        match self {
+            BrokerKind::Kafka => "Topic",
+            BrokerKind::RabbitMq => "Routing Key",
+        }
+    }
+
+    /// 「刷新」按钮拉取的列表叫什么：Kafka 是 topic 列表，RabbitMQ 是队列列表。
+    pub fn target_collection_label(self) -> &'static str {
+        match self {
+            BrokerKind::Kafka => "Topic",
+            BrokerKind::RabbitMq => "队列",
+        }
+    }
+
+    /// 新建连接时的默认名称。第 1 个（index 0）默认指向本地 Docker 服务。
+    pub fn default_connection_name(self, index: usize) -> String {
+        match self {
+            BrokerKind::Kafka => {
+                if index == 0 {
+                    "本地 Kafka".to_owned()
+                } else {
+                    format!("Kafka 连接 {}", index + 1)
+                }
+            }
+            BrokerKind::RabbitMq => {
+                if index == 0 {
+                    "本地 RabbitMQ".to_owned()
+                } else {
+                    format!("RabbitMQ 连接 {}", index + 1)
+                }
+            }
+        }
+    }
+
+    pub const ALL: &'static [BrokerKind] = &[BrokerKind::Kafka, BrokerKind::RabbitMq];
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -174,13 +213,144 @@ impl KafkaConfig {
     }
 }
 
-/// 一个 MQ 连接。不同类型 MQ 的连接参数放在各自的字段中（初版只有 kafka）。
+/// RabbitMQ 默认 AMQP 端口 / AMQPS（TLS）端口 / 管理接口端口。
+pub const DEFAULT_RABBITMQ_PORT: u16 = 5672;
+pub const DEFAULT_RABBITMQ_TLS_PORT: u16 = 5671;
+pub const DEFAULT_RABBITMQ_MANAGEMENT_PORT: u16 = 15672;
+
+/// RabbitMQ 连接参数（AMQP 0-9-1）。
+///
+/// 老版本配置文件里的连接没有这个字段，全部按默认值处理（本地 guest 账号、默认 vhost）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RabbitMqConfig {
+    pub host: String,
+    /// 0 表示使用默认端口（5672；启用 TLS 时为 5671）
+    pub port: u16,
+    /// 虚拟主机，默认 "/"
+    pub virtual_host: String,
+    pub username: String,
+    pub password: String,
+    /// 是否使用 amqps（TLS）
+    pub tls: bool,
+    /// 管理接口根地址（如 http://host:15672），用于刷新队列列表；留空则按 host 推算
+    pub management_url: String,
+}
+
+impl Default for RabbitMqConfig {
+    fn default() -> Self {
+        Self {
+            host: "localhost".to_owned(),
+            port: DEFAULT_RABBITMQ_PORT,
+            virtual_host: "/".to_owned(),
+            username: "guest".to_owned(),
+            password: "guest".to_owned(),
+            tls: false,
+            management_url: String::new(),
+        }
+    }
+}
+
+impl RabbitMqConfig {
+    /// 虚拟主机（已 trim；空白视为默认的 "/"）。
+    pub fn vhost(&self) -> &str {
+        let v = self.virtual_host.trim();
+        if v.is_empty() {
+            "/"
+        } else {
+            v
+        }
+    }
+
+    pub fn effective_port(&self) -> u16 {
+        if self.port == 0 {
+            if self.tls {
+                DEFAULT_RABBITMQ_TLS_PORT
+            } else {
+                DEFAULT_RABBITMQ_PORT
+            }
+        } else {
+            self.port
+        }
+    }
+
+    /// 不含账号密码的 AMQP 地址，用于日志与界面展示，例如 amqp://localhost:5672/%2F
+    pub fn endpoint(&self) -> String {
+        let scheme = if self.tls { "amqps" } else { "amqp" };
+        format!(
+            "{}://{}:{}/{}",
+            scheme,
+            self.host.trim(),
+            self.effective_port(),
+            encode_vhost(self.vhost())
+        )
+    }
+
+    /// 用于界面展示的一行摘要。
+    pub fn summary(&self) -> String {
+        let mut s = format!("{}:{}", self.host.trim(), self.effective_port());
+        let vhost = self.vhost();
+        if vhost != "/" {
+            s.push_str(&format!("  [vhost {vhost}]"));
+        }
+        if self.tls {
+            s.push_str("  [AMQPS]");
+        }
+        s
+    }
+
+    /// 管理接口根地址（不带末尾斜杠）。自定义地址优先，否则按 host 与 TLS 推算。
+    pub fn management_base_url(&self) -> String {
+        let custom = self.management_url.trim().trim_end_matches('/');
+        if !custom.is_empty() {
+            return custom.to_owned();
+        }
+        let scheme = if self.tls { "https" } else { "http" };
+        format!(
+            "{}://{}:{}",
+            scheme,
+            self.host.trim(),
+            DEFAULT_RABBITMQ_MANAGEMENT_PORT
+        )
+    }
+}
+
+/// 对虚拟主机名做 URL 路径编码：AMQP URI 把路径当作 vhost，"/" 必须写成 %2F
+/// （lapin 把空路径当作默认 vhost，却把 "/" 当作空 vhost），其它非字母数字字节也按字节百分号编码。
+pub fn encode_vhost(vhost: &str) -> String {
+    if vhost == "/" {
+        return "%2F".to_owned();
+    }
+    let mut out = String::with_capacity(vhost.len());
+    for b in vhost.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// 一个 MQ 连接。不同类型 MQ 的连接参数放在各自的字段中，由 kind 决定实际使用哪一个。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Connection {
     pub id: String,
     pub name: String,
     pub kind: BrokerKind,
+    #[serde(default)]
     pub kafka: KafkaConfig,
+    #[serde(default)]
+    pub rabbitmq: RabbitMqConfig,
+}
+
+impl Connection {
+    /// 界面展示的一行摘要（按 MQ 类型）。
+    pub fn summary(&self) -> String {
+        match self.kind {
+            BrokerKind::Kafka => self.kafka.summary(),
+            BrokerKind::RabbitMq => self.rabbitmq.summary(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -266,7 +436,14 @@ pub struct MockJob {
     pub connection_id: String,
     /// 数据文件路径，每行一条报文
     pub data_file: String,
+    /// 发送目标：Kafka 为 topic 名；RabbitMQ 为 routing key
     pub topic: String,
+    /// 仅 RabbitMQ：交换机名称，留空表示默认交换机（按 routing key 直接投递到同名队列）
+    #[serde(default)]
+    pub exchange: String,
+    /// 仅 RabbitMQ：使用默认交换机且目标队列不存在时，自动声明一个同名持久化队列
+    #[serde(default = "default_true")]
+    pub auto_declare: bool,
     #[serde(default)]
     pub interval: Interval,
     /// 程序启动（或加载配置）时自动开始发送
@@ -349,6 +526,10 @@ fn default_version() -> u32 {
     CONFIG_VERSION
 }
 
+fn default_true() -> bool {
+    true
+}
+
 pub fn new_id() -> String {
     Uuid::new_v4().simple().to_string()
 }
@@ -378,6 +559,7 @@ impl AppConfig {
             name: "本地 Kafka (Docker)".to_owned(),
             kind: BrokerKind::Kafka,
             kafka: KafkaConfig::default(),
+            rabbitmq: RabbitMqConfig::default(),
         };
         let mut jobs = Vec::new();
         if let Some(sample) = find_sample_data() {
@@ -387,6 +569,8 @@ impl AppConfig {
                 connection_id: conn.id.clone(),
                 data_file: sample.to_string_lossy().to_string(),
                 topic: "mock-orders".to_owned(),
+                exchange: String::new(),
+                auto_declare: true,
                 interval: Interval::OneSecond,
                 auto_start: false,
             });
@@ -407,12 +591,17 @@ impl AppConfig {
         for c in &mut self.connections {
             c.name = trimmed(&c.name, "未命名连接");
             c.kafka.brokers = c.kafka.brokers.trim().to_owned();
+            c.rabbitmq.host = trimmed(&c.rabbitmq.host, "localhost");
+            c.rabbitmq.virtual_host = trimmed(&c.rabbitmq.virtual_host, "/");
+            c.rabbitmq.username = c.rabbitmq.username.trim().to_owned();
+            c.rabbitmq.management_url = c.rabbitmq.management_url.trim().to_owned();
         }
         let conn_ids: HashSet<String> = self.connections.iter().map(|c| c.id.clone()).collect();
         self.jobs.retain(|j| conn_ids.contains(&j.connection_id));
         for j in &mut self.jobs {
             j.name = trimmed(&j.name, "未命名任务");
             j.topic = j.topic.trim().to_owned();
+            j.exchange = j.exchange.trim().to_owned();
             j.data_file = j.data_file.trim().to_owned();
         }
         if let Some(id) = &self.selected_connection_id {
@@ -473,6 +662,8 @@ impl AppConfig {
                 .map(|j| j.data_file.clone())
                 .unwrap_or_default(),
             topic: String::new(),
+            exchange: String::new(),
+            auto_declare: true,
             interval: Interval::OneSecond,
             auto_start: false,
         }
@@ -667,6 +858,17 @@ mod tests {
             name: format!("连接 {id}"),
             kind: BrokerKind::Kafka,
             kafka: KafkaConfig::default(),
+            rabbitmq: RabbitMqConfig::default(),
+        }
+    }
+
+    fn rabbit_conn(id: &str) -> Connection {
+        Connection {
+            id: id.to_owned(),
+            name: format!("RabbitMQ {id}"),
+            kind: BrokerKind::RabbitMq,
+            kafka: KafkaConfig::default(),
+            rabbitmq: RabbitMqConfig::default(),
         }
     }
 
@@ -677,9 +879,110 @@ mod tests {
             connection_id: conn_id.to_owned(),
             data_file: "data.txt".to_owned(),
             topic: "t".to_owned(),
+            exchange: String::new(),
+            auto_declare: true,
             interval: Interval::OneSecond,
             auto_start: false,
         }
+    }
+
+    #[test]
+    fn broker_kind_serde_and_labels() {
+        assert_eq!(serde_json::to_string(&BrokerKind::Kafka).unwrap(), r#""kafka""#);
+        assert_eq!(serde_json::to_string(&BrokerKind::RabbitMq).unwrap(), r#""rabbitmq""#);
+        assert_eq!(serde_json::from_str::<BrokerKind>(r#""rabbitmq""#).unwrap(), BrokerKind::RabbitMq);
+        assert_eq!(BrokerKind::RabbitMq.label(), "RabbitMQ");
+        assert_eq!(BrokerKind::Kafka.target_label(), "Topic");
+        assert_eq!(BrokerKind::RabbitMq.target_label(), "Routing Key");
+        assert_eq!(BrokerKind::Kafka.target_collection_label(), "Topic");
+        assert_eq!(BrokerKind::RabbitMq.target_collection_label(), "队列");
+        assert_eq!(BrokerKind::Kafka.default_connection_name(0), "本地 Kafka");
+        assert_eq!(BrokerKind::Kafka.default_connection_name(2), "Kafka 连接 3");
+        assert_eq!(BrokerKind::RabbitMq.default_connection_name(0), "本地 RabbitMQ");
+        assert_eq!(BrokerKind::RabbitMq.default_connection_name(1), "RabbitMQ 连接 2");
+        assert_eq!(BrokerKind::ALL, &[BrokerKind::Kafka, BrokerKind::RabbitMq]);
+    }
+
+    #[test]
+    fn rabbitmq_config_summary_endpoint_and_management_url() {
+        let mut cfg = RabbitMqConfig::default();
+        assert_eq!(cfg.endpoint(), "amqp://localhost:5672/%2F");
+        assert_eq!(cfg.summary(), "localhost:5672");
+        assert_eq!(cfg.management_base_url(), "http://localhost:15672");
+        assert_eq!(rabbit_conn("c").summary(), "localhost:5672");
+
+        cfg.tls = true;
+        cfg.port = 0;
+        cfg.virtual_host = "pay/prod".to_owned();
+        cfg.host = " mq.example.com ".to_owned();
+        assert_eq!(cfg.effective_port(), DEFAULT_RABBITMQ_TLS_PORT);
+        assert_eq!(cfg.endpoint(), "amqps://mq.example.com:5671/pay%2Fprod");
+        assert_eq!(cfg.summary(), "mq.example.com:5671  [vhost pay/prod]  [AMQPS]");
+        assert_eq!(cfg.management_base_url(), "https://mq.example.com:15672");
+
+        cfg.management_url = " https://mq.example.com:15673/ ".to_owned();
+        assert_eq!(cfg.management_base_url(), "https://mq.example.com:15673");
+
+        assert_eq!(encode_vhost("/"), "%2F");
+        assert_eq!(encode_vhost("订单"), "%E8%AE%A2%E5%8D%95");
+        assert_eq!(encode_vhost("pay-prod_1.v~2"), "pay-prod_1.v~2");
+
+        // 空白 vhost 视为默认 "/"
+        cfg.virtual_host = "  ".to_owned();
+        assert_eq!(cfg.vhost(), "/");
+        assert_eq!(cfg.endpoint(), "amqps://mq.example.com:5671/%2F");
+    }
+
+    #[test]
+    fn rabbitmq_config_json_roundtrip_and_legacy_compat() {
+        let mut cfg = AppConfig::new();
+        let mut c = rabbit_conn("r1");
+        c.rabbitmq.virtual_host = "pay".to_owned();
+        c.rabbitmq.username = "app".to_owned();
+        c.rabbitmq.password = "secret".to_owned();
+        cfg.connections.push(c);
+        let mut j = job("j1", "r1");
+        j.exchange = "orders".to_owned();
+        j.auto_declare = false;
+        cfg.jobs.push(j);
+        let json = serde_json::to_string_pretty(&cfg).unwrap();
+        let back: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, cfg);
+
+        // 旧版本配置（没有 rabbitmq / exchange / auto_declare 字段）仍可加载
+        let legacy: AppConfig = serde_json::from_str(
+            r#"{"connections":[{"id":"c","name":"n","kind":"kafka","kafka":{"brokers":"localhost:9092"}}],
+                "jobs":[{"id":"j","name":"t","connection_id":"c","data_file":"d.txt","topic":"t"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.connections[0].rabbitmq, RabbitMqConfig::default());
+        assert_eq!(legacy.jobs[0].exchange, "");
+        assert!(legacy.jobs[0].auto_declare, "省略 auto_declare 时默认为 true");
+
+        // RabbitMQ 连接可以省略 kafka 字段，rabbitmq 块里省略的字段取默认值
+        let rabbit: Connection = serde_json::from_str(
+            r#"{"id":"c","name":"n","kind":"rabbitmq","rabbitmq":{"host":"127.0.0.1","virtual_host":"pay"}}"#,
+        )
+        .unwrap();
+        assert_eq!(rabbit.kind, BrokerKind::RabbitMq);
+        assert_eq!(rabbit.rabbitmq.host, "127.0.0.1");
+        assert_eq!(rabbit.rabbitmq.virtual_host, "pay");
+        assert_eq!(rabbit.rabbitmq.port, DEFAULT_RABBITMQ_PORT);
+        assert_eq!(rabbit.rabbitmq.username, "guest");
+        assert_eq!(rabbit.kafka, KafkaConfig::default());
+
+        // normalize 补齐空白字段
+        let mut n = rabbit.clone();
+        n.rabbitmq.host = "  ".to_owned();
+        n.rabbitmq.virtual_host = String::new();
+        n.rabbitmq.management_url = " http://x:15672 ".to_owned();
+        let mut app = AppConfig::new();
+        app.connections.push(n);
+        app.normalize();
+        let c = &app.connections[0];
+        assert_eq!(c.rabbitmq.host, "localhost");
+        assert_eq!(c.rabbitmq.virtual_host, "/");
+        assert_eq!(c.rabbitmq.management_url, "http://x:15672");
     }
 
     #[test]

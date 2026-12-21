@@ -9,11 +9,13 @@ use std::time::{Duration, Instant, SystemTime};
 
 use egui::{Color32, Layout, RichText};
 
+use crate::broker::{self, BrokerInfo};
 use crate::config::{
-    self, AppConfig, BrokerKind, Connection, Interval, KafkaConfig, MockJob, SaslMechanism, SecurityProtocol, ThemeMode,
+    self, AppConfig, BrokerKind, Connection, Interval, KafkaConfig, MockJob, RabbitMqConfig, SaslMechanism, SecurityProtocol, ThemeMode,
     BOTTOM_PANE_MAX_HEIGHT, BOTTOM_PANE_MIN_HEIGHT,
 };
 use crate::kafka;
+use crate::rabbitmq;
 use crate::runner::{self, JobHandle, Level};
 use crate::util;
 
@@ -38,17 +40,21 @@ const SCREENSHOT_DELAY: Duration = Duration::from_secs(6);
 enum AsyncResult {
     TestConnection {
         token: u64,
-        result: Result<kafka::BrokerInfo, String>,
+        result: Result<BrokerInfo, String>,
     },
     ClusterInfo {
         conn_id: String,
-        result: Result<kafka::BrokerInfo, String>,
+        result: Result<BrokerInfo, String>,
     },
 }
 
 struct ConnDialog {
     draft: Connection,
     editing: bool,
+    /// 新建时的默认名称：切换 MQ 类型时，名称还是（或沿用）默认值就跟着换；编辑已有连接时为空
+    default_name: String,
+    /// 新建连接在列表中的序号（用于生成默认名称）；编辑时为 None
+    new_index: Option<usize>,
     testing: bool,
     test_token: Option<u64>,
     test_result: Option<Result<String, String>>,
@@ -82,7 +88,8 @@ pub struct App {
 
     topics: HashMap<String, Vec<String>>,
     loading_topics: HashSet<String>,
-    health: HashMap<String, Result<usize, String>>,
+    /// 连接探测结果：Ok 为「在线 · …」后面的文字（如 “3 个 broker” / “localhost:5672”），Err 为错误描述
+    health: HashMap<String, Result<String, String>>,
 
     conn_dialog: Option<ConnDialog>,
     confirm: Option<Confirm>,
@@ -275,14 +282,21 @@ fn validate_connection(conn: &Connection) -> Result<(), String> {
     if conn.name.trim().is_empty() {
         return Err("请填写连接名称".to_owned());
     }
-    if conn.kafka.broker_list().is_empty() {
+    match conn.kind {
+        BrokerKind::Kafka => validate_kafka(&conn.kafka),
+        BrokerKind::RabbitMq => rabbitmq::validate_host(&conn.rabbitmq),
+    }
+}
+
+fn validate_kafka(cfg: &KafkaConfig) -> Result<(), String> {
+    if cfg.broker_list().is_empty() {
         return Err("请填写 Kafka 地址，例如 localhost:9092".to_owned());
     }
-    if conn.kafka.security_protocol.uses_ssl() && !kafka::SSL_SUPPORTED {
+    if cfg.security_protocol.uses_ssl() && !kafka::SSL_SUPPORTED {
         return Err("当前构建未启用 SSL 支持，请使用 --features kafka-ssl 编译".to_owned());
     }
-    if conn.kafka.security_protocol.uses_sasl() {
-        match &conn.kafka.sasl {
+    if cfg.security_protocol.uses_sasl() {
+        match &cfg.sasl {
             None => return Err("选择了 SASL 认证，请填写用户名和密码".to_owned()),
             Some(sasl) if sasl.username.trim().is_empty() => {
                 return Err("SASL 用户名不能为空".to_owned())
@@ -291,6 +305,23 @@ fn validate_connection(conn: &Connection) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// 任务列表第三列的表头：按任务所属连接的类型显示 Topic / Routing Key。
+fn jobs_target_header(cfg: &AppConfig, jobs: &[MockJob]) -> &'static str {
+    let mut kafka = false;
+    let mut rabbit = false;
+    for j in jobs {
+        match cfg.connection(&j.connection_id).map(|c| c.kind) {
+            Some(BrokerKind::RabbitMq) => rabbit = true,
+            _ => kafka = true,
+        }
+    }
+    match (kafka, rabbit) {
+        (false, true) => "Routing Key",
+        (true, true) => "Topic / Routing Key",
+        _ => "Topic",
+    }
 }
 
 fn pick_data_file(current: &str) -> Option<String> {
@@ -427,6 +458,14 @@ impl App {
 
     fn refreshing_topics(&self, conn_id: &str) -> bool {
         self.loading_topics.contains(conn_id)
+    }
+
+    /// 连接的 MQ 类型；连接已被删除时按 Kafka 显示（此时任务无法运行，文案无关紧要）
+    fn connection_kind(&self, conn_id: &str) -> BrokerKind {
+        self.cfg
+            .connection(conn_id)
+            .map(|c| c.kind)
+            .unwrap_or(BrokerKind::Kafka)
     }
 
     fn busy(&self) -> bool {
@@ -572,11 +611,12 @@ impl App {
             self.open_new_connection_dialog();
             return;
         };
+        let target_label = self.connection_kind(&conn_id).target_label();
         let n = self.cfg.jobs.len() + 1;
         let job = self.cfg.job_template(&conn_id, n);
         self.cfg.add_job(job);
         self.dirty = true;
-        self.toast_ok("已创建任务，请填写数据文件与 Topic 后启动");
+        self.toast_ok(format!("已创建任务，请填写数据文件与 {target_label} 后启动"));
     }
 
     fn duplicate_job(&mut self, id: &str) {
@@ -620,10 +660,10 @@ impl App {
             return;
         }
         self.loading_topics.insert(conn_id.clone());
-        let kafka_cfg = conn.kafka.clone();
+        let probe_conn = conn.clone();
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let result = kafka::probe(&kafka_cfg, PROBE_TIMEOUT);
+            let result = broker::probe(&probe_conn, PROBE_TIMEOUT);
             let _ = tx.send(AsyncResult::ClusterInfo { conn_id, result });
         });
     }
@@ -632,7 +672,7 @@ impl App {
         if let Some(conn) = self.cfg.connection(conn_id).cloned() {
             self.probe_connection(&conn);
         } else {
-            self.toast_error("任务所属的连接不存在，无法刷新 Topic");
+            self.toast_error("任务所属的连接不存在，无法刷新列表");
         }
     }
 
@@ -647,36 +687,42 @@ impl App {
         dlg.test_token = Some(token);
         dlg.test_result = None;
         dlg.error = None;
-        let kafka_cfg = dlg.draft.kafka.clone();
+        let probe_conn = dlg.draft.clone();
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let result = kafka::probe(&kafka_cfg, PROBE_TIMEOUT);
+            let result = broker::probe(&probe_conn, PROBE_TIMEOUT);
             let _ = tx.send(AsyncResult::TestConnection { token, result });
         });
     }
 
     fn open_new_connection_dialog(&mut self) {
         let count = self.cfg.connections.len();
+        // 类型默认跟随当前选中的连接（没有选中时为 Kafka）；地址沿用选中连接的，方便"再建一个同集群的"
+        let kind = self
+            .cfg
+            .selected_connection()
+            .map(|c| c.kind)
+            .unwrap_or(BrokerKind::Kafka);
         let brokers = self
             .cfg
             .selected_connection()
             .map(|c| c.kafka.brokers.clone())
             .unwrap_or_else(|| "localhost:9092".to_owned());
+        let name = kind.default_connection_name(count);
         self.conn_dialog = Some(ConnDialog {
             draft: Connection {
                 id: config::new_id(),
-                name: if count == 0 {
-                    "本地 Kafka".to_owned()
-                } else {
-                    format!("Kafka 连接 {}", count + 1)
-                },
-                kind: BrokerKind::Kafka,
+                name: name.clone(),
+                kind,
                 kafka: KafkaConfig {
                     brokers,
                     ..Default::default()
                 },
+                rabbitmq: RabbitMqConfig::default(),
             },
             editing: false,
+            default_name: name,
+            new_index: Some(count),
             testing: false,
             test_token: None,
             test_result: None,
@@ -689,6 +735,8 @@ impl App {
             self.conn_dialog = Some(ConnDialog {
                 draft: conn,
                 editing: true,
+                default_name: String::new(),
+                new_index: None,
                 testing: false,
                 test_token: None,
                 test_result: None,
@@ -836,8 +884,8 @@ impl App {
                     self.loading_topics.remove(&conn_id);
                     match result {
                         Ok(info) => {
-                            self.topics.insert(conn_id.clone(), info.topics);
-                            self.health.insert(conn_id, Ok(info.brokers.len()));
+                            self.topics.insert(conn_id.clone(), info.targets);
+                            self.health.insert(conn_id, Ok(info.health_label));
                         }
                         Err(e) => {
                             let selected = self.cfg.selected_connection_id.as_deref() == Some(conn_id.as_str());
@@ -975,7 +1023,7 @@ impl App {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new("MQ Mock Hub").strong().size(20.0));
-            ui.label(weak_small(format!("v{} · Kafka", env!("CARGO_PKG_VERSION"))));
+            ui.label(weak_small(format!("v{} · Kafka · RabbitMQ", env!("CARGO_PKG_VERSION"))));
             ui.separator();
             if ui.button("打开配置…").clicked() {
                 self.pick_and_load_config();
@@ -1068,7 +1116,7 @@ impl App {
         let conns: Vec<Connection> = self.cfg.connections.clone();
         let mut clicked: Option<String> = None;
         if conns.is_empty() {
-            ui.label(weak("还没有连接。点击「+ 新建」创建一个 Kafka 连接。"));
+            ui.label(weak("还没有连接。点击「+ 新建」创建一个 Kafka 或 RabbitMQ 连接。"));
         }
 
         for conn in &conns {
@@ -1102,10 +1150,10 @@ impl App {
                         });
                     });
                     ui.add(
-                        egui::Label::new(RichText::new(conn.kafka.summary()).weak().small().monospace())
+                        egui::Label::new(RichText::new(conn.summary()).weak().small().monospace())
                             .truncate(),
                     )
-                    .on_hover_text(conn.kafka.summary());
+                    .on_hover_text(conn.summary());
                     ui.horizontal(|ui| {
                         ui.label(weak_small(format!("{} 个任务", jobs.len())));
                         if running > 0 {
@@ -1115,8 +1163,8 @@ impl App {
                             ui.spinner();
                         } else {
                             match &health {
-                                Some(Ok(n)) => ui.label(
-                                    Tone::Ok.text(ui, format!("在线 · {n} 个 broker")).small(),
+                                Some(Ok(label)) => ui.label(
+                                    Tone::Ok.text(ui, format!("在线 · {label}")).small(),
                                 ),
                                 Some(Err(_)) => ui.label(Tone::Err.text(ui, "无法连接").small()),
                                 None => ui.label(weak_small("未测试")),
@@ -1161,7 +1209,16 @@ impl App {
                         self.toast_ok("正在测试连接…");
                     }
                 }
-                if ui.button("刷新 Topic").clicked() {
+                let kind = sel
+                    .as_deref()
+                    .and_then(|id| self.cfg.connection(id))
+                    .map(|c| c.kind)
+                    .unwrap_or(BrokerKind::Kafka);
+                let refresh_label = match kind {
+                    BrokerKind::Kafka => "刷新 Topic".to_owned(),
+                    BrokerKind::RabbitMq => "刷新队列".to_owned(),
+                };
+                if ui.button(refresh_label).clicked() {
                     if let Some(id) = sel.as_deref() {
                         self.refresh_topics(id);
                     }
@@ -1325,7 +1382,7 @@ impl App {
 
         if jobs.is_empty() {
             ui.label(weak(
-                "暂无任务。点击「+ 新建任务」创建，每个任务指定一个数据文件和一个 Topic。",
+                "暂无任务。点击「+ 新建任务」创建，每个任务指定一个数据文件、发送目标（Topic 或 Routing Key）和发送间隔。",
             ));
             return;
         }
@@ -1338,7 +1395,16 @@ impl App {
             .spacing([12.0, 6.0])
             .min_col_width(48.0)
             .show(ui, |ui| {
-                for h in ["任务", "连接", "Topic", "间隔", "状态", "已发送", "失败", "操作"] {
+                for h in [
+                    "任务",
+                    "连接",
+                    jobs_target_header(&self.cfg, &jobs),
+                    "间隔",
+                    "状态",
+                    "已发送",
+                    "失败",
+                    "操作",
+                ] {
                     ui.label(RichText::new(h).strong());
                 }
                 ui.end_row();
@@ -1404,10 +1470,14 @@ impl App {
     fn ui_job_config_section(&mut self, ui: &mut egui::Ui) {
         // 说明里带上所选任务的名字，和上方列表的选中行对应起来
         let desc = match self.cfg.selected_job() {
-            Some(j) if self.is_running(&j.id) => {
-                format!("任务「{}」的文件、Topic 与发送间隔 · 运行中，停止后才能修改", j.name)
+            Some(j) => {
+                let target = self.connection_kind(&j.connection_id).target_label();
+                if self.is_running(&j.id) {
+                    format!("任务「{}」的文件、{target} 与发送间隔 · 运行中，停止后才能修改", j.name)
+                } else {
+                    format!("任务「{}」的文件、{target} 与发送间隔", j.name)
+                }
             }
-            Some(j) => format!("任务「{}」的文件、Topic 与发送间隔", j.name),
             None => "所选任务的文件、Topic 与发送间隔".to_owned(),
         };
         section_header(ui, 2, "任务配置", &desc);
@@ -1423,6 +1493,8 @@ impl App {
         let original = self.cfg.jobs[idx].clone();
         let mut draft = original.clone();
         let running = self.is_running(&draft.id);
+        // 文案随所属连接的类型变化：Kafka 填 Topic，RabbitMQ 填 Routing Key（可再选 Exchange）
+        let kind = self.connection_kind(&draft.connection_id);
         let conns: Vec<(String, String)> = self
             .cfg
             .connections
@@ -1486,12 +1558,26 @@ impl App {
                     });
                     ui.end_row();
 
-                    ui.label("Topic");
+                    let (target_hint, pick_empty, pick_some, pick_none) = match kind {
+                        BrokerKind::Kafka => (
+                            "不存在时由集群自动创建",
+                            "已有 Topic",
+                            "选择已有 Topic",
+                            "暂无 Topic，请先点击刷新",
+                        ),
+                        BrokerKind::RabbitMq => (
+                            "队列名（默认交换机按它投递到同名队列）",
+                            "已有队列",
+                            "选择已有队列",
+                            "暂无队列，请先点击刷新",
+                        ),
+                    };
+                    ui.label(kind.target_label());
                     ui.horizontal(|ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut draft.topic)
                                 .desired_width(220.0)
-                                .hint_text("不存在时由集群自动创建"),
+                                .hint_text(target_hint),
                         );
                         let empty = self
                             .topics
@@ -1499,21 +1585,18 @@ impl App {
                             .map(|t| t.is_empty())
                             .unwrap_or(true);
                         egui::ComboBox::from_id_salt(("job_topic_pick", &draft.id))
-                            .selected_text(
-                                RichText::new(if empty { "已有 Topic" } else { "选择已有 Topic" })
-                                    .small(),
-                            )
+                            .selected_text(RichText::new(if empty { pick_empty } else { pick_some }).small())
                             .show_ui(ui, |ui| {
                                 ui.set_min_width(260.0);
-                                let topics = self
+                                let targets = self
                                     .topics
                                     .get(&draft.connection_id)
                                     .cloned()
                                     .unwrap_or_default();
-                                if topics.is_empty() {
-                                    ui.label(weak("暂无 Topic，请先点击刷新"));
+                                if targets.is_empty() {
+                                    ui.label(weak(pick_none));
                                 }
-                                for t in topics {
+                                for t in targets {
                                     ui.selectable_value(&mut draft.topic, t.clone(), t);
                                 }
                             });
@@ -1525,6 +1608,28 @@ impl App {
                         }
                     });
                     ui.end_row();
+
+                    if kind == BrokerKind::RabbitMq {
+                        ui.label("Exchange");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut draft.exchange)
+                                    .desired_width(220.0)
+                                    .hint_text("留空使用默认交换机"),
+                            );
+                            ui.label(weak_small(
+                                "自定义交换机需已绑定队列；留空则按 Routing Key 投递到同名队列",
+                            ));
+                        });
+                        ui.end_row();
+
+                        ui.label("自动声明队列");
+                        ui.checkbox(
+                            &mut draft.auto_declare,
+                            "默认交换机模式下，队列不存在时自动创建（持久化队列）",
+                        );
+                        ui.end_row();
+                    }
 
                     ui.label("发送间隔");
                     ui.horizontal(|ui| {
@@ -1572,9 +1677,14 @@ impl App {
                     ui.end_row();
 
                     ui.label("说明");
-                    ui.label(weak(
-                        "数据文件按行依次发送，发到末尾后回到第一行循环；每条报文同步等待 broker 确认后才计时下一条。",
-                    ));
+                    ui.label(weak(match kind {
+                        BrokerKind::Kafka => {
+                            "数据文件按行依次发送，发到末尾后回到第一行循环；每条报文同步等待 broker 确认后才计时下一条。"
+                        }
+                        BrokerKind::RabbitMq => {
+                            "数据文件按行依次发送，发到末尾后回到第一行循环；每条报文同步等待 RabbitMQ 确认（publisher confirm）后才计时下一条。"
+                        }
+                    }));
                     ui.end_row();
                 });
         });
@@ -1599,6 +1709,10 @@ impl App {
                 }
             } else {
                 let job = self.cfg.job(&job_id).cloned();
+                let target_label = job
+                    .as_ref()
+                    .map(|j| self.connection_kind(&j.connection_id).target_label())
+                    .unwrap_or("Topic");
                 let ready = job
                     .as_ref()
                     .map(|j| !j.topic.trim().is_empty() && !j.data_file.trim().is_empty())
@@ -1606,7 +1720,7 @@ impl App {
                 let btn = egui::Button::new(RichText::new("启动任务").strong());
                 if ui
                     .add_enabled(ready, btn)
-                    .on_disabled_hover_text("请先填写数据文件和 Topic")
+                    .on_disabled_hover_text(format!("请先填写数据文件和 {target_label}"))
                     .clicked()
                 {
                     self.start_job(&job_id, true);
@@ -1697,8 +1811,10 @@ impl App {
         let job = self.cfg.selected_job().cloned();
         let desc = match &job {
             Some(j) => format!(
-                "任务「{}」· Topic {} 的发送进度、最近报文与日志",
-                j.name, j.topic
+                "任务「{}」· {} {} 的发送进度、最近报文与日志",
+                j.name,
+                self.connection_kind(&j.connection_id).target_label(),
+                j.topic
             ),
             None => "所选任务的发送进度、最近报文与日志".to_owned(),
         };
@@ -1863,11 +1979,12 @@ impl App {
                     ui.add(
                         egui::TextEdit::singleline(&mut dlg.draft.name)
                             .desired_width(400.0)
-                            .hint_text("例如：本地 Kafka"),
+                            .hint_text(format!("例如：{}", dlg.draft.kind.default_connection_name(0))),
                     );
                     ui.end_row();
 
                     ui.label("MQ 类型");
+                    let kind_before = dlg.draft.kind;
                     egui::ComboBox::from_id_salt("conn_kind")
                         .selected_text(dlg.draft.kind.label())
                         .show_ui(ui, |ui| {
@@ -1876,73 +1993,147 @@ impl App {
                                 ui.selectable_value(&mut dlg.draft.kind, *k, k.label());
                             }
                         });
-                    ui.label(weak_small("RocketMQ / RabbitMQ 等后续版本支持"));
-                    ui.end_row();
-
-                    ui.label("Kafka 地址");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut dlg.draft.kafka.brokers)
-                            .desired_width(400.0)
-                            .hint_text("host:port，多个用英文逗号分隔"),
-                    );
-                    ui.end_row();
-                    ui.label("");
-                    ui.label(weak_small("例如 localhost:9092 或 10.0.0.1:9092,10.0.0.2:9092"));
-                    ui.end_row();
-
-                    ui.label("安全协议");
-                    egui::ComboBox::from_id_salt("conn_security")
-                        .selected_text(dlg.draft.kafka.security_protocol.label())
-                        .show_ui(ui, |ui| {
-                            ui.set_min_width(300.0);
-                            for p in SecurityProtocol::ALL {
-                                let enabled = !p.uses_ssl() || kafka::SSL_SUPPORTED;
-                                let resp = ui.add_enabled(
-                                    enabled,
-                                    egui::Button::selectable(
-                                        dlg.draft.kafka.security_protocol == *p,
-                                        p.label(),
-                                    ),
-                                );
-                                if resp.clicked() {
-                                    dlg.draft.kafka.security_protocol = *p;
-                                }
-                                if !enabled {
-                                    resp.on_disabled_hover_text(
-                                        "当前构建未包含 SSL，需使用 --features kafka-ssl 编译",
-                                    );
-                                }
+                    if dlg.draft.kind != kind_before {
+                        // 名称还是默认值（或留空）时，跟着换成新类型的默认名称；换类型后旧的测试结果不再有意义
+                        let name = dlg.draft.name.trim();
+                        if let Some(i) = dlg.new_index {
+                            if name.is_empty() || name == dlg.default_name {
+                                dlg.default_name = dlg.draft.kind.default_connection_name(i);
+                                dlg.draft.name = dlg.default_name.clone();
                             }
-                        });
+                        }
+                        dlg.test_result = None;
+                        dlg.error = None;
+                    }
+                    ui.label(weak_small("RocketMQ 等后续版本支持"));
                     ui.end_row();
 
-                    if dlg.draft.kafka.security_protocol.uses_sasl() {
-                        if dlg.draft.kafka.sasl.is_none() {
-                            dlg.draft.kafka.sasl = Some(Default::default());
-                        }
-                        let sasl = dlg.draft.kafka.sasl.as_mut().unwrap();
-                        ui.label("SASL 机制");
-                        egui::ComboBox::from_id_salt("conn_sasl_mech")
-                            .selected_text(sasl.mechanism.label())
-                            .show_ui(ui, |ui| {
-                                ui.set_min_width(160.0);
-                                for m in SaslMechanism::ALL {
-                                    ui.selectable_value(&mut sasl.mechanism, *m, m.label());
+                    match dlg.draft.kind {
+                        BrokerKind::Kafka => {
+                            ui.label("Kafka 地址");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut dlg.draft.kafka.brokers)
+                                    .desired_width(400.0)
+                                    .hint_text("host:port，多个用英文逗号分隔"),
+                            );
+                            ui.end_row();
+                            ui.label("");
+                            ui.label(weak_small("例如 localhost:9092 或 10.0.0.1:9092,10.0.0.2:9092"));
+                            ui.end_row();
+
+                            ui.label("安全协议");
+                            egui::ComboBox::from_id_salt("conn_security")
+                                .selected_text(dlg.draft.kafka.security_protocol.label())
+                                .show_ui(ui, |ui| {
+                                    ui.set_min_width(300.0);
+                                    for p in SecurityProtocol::ALL {
+                                        let enabled = !p.uses_ssl() || kafka::SSL_SUPPORTED;
+                                        let resp = ui.add_enabled(
+                                            enabled,
+                                            egui::Button::selectable(
+                                                dlg.draft.kafka.security_protocol == *p,
+                                                p.label(),
+                                            ),
+                                        );
+                                        if resp.clicked() {
+                                            dlg.draft.kafka.security_protocol = *p;
+                                        }
+                                        if !enabled {
+                                            resp.on_disabled_hover_text(
+                                                "当前构建未包含 SSL，需使用 --features kafka-ssl 编译",
+                                            );
+                                        }
+                                    }
+                                });
+                            ui.end_row();
+
+                            if dlg.draft.kafka.security_protocol.uses_sasl() {
+                                if dlg.draft.kafka.sasl.is_none() {
+                                    dlg.draft.kafka.sasl = Some(Default::default());
                                 }
+                                let sasl = dlg.draft.kafka.sasl.as_mut().unwrap();
+                                ui.label("SASL 机制");
+                                egui::ComboBox::from_id_salt("conn_sasl_mech")
+                                    .selected_text(sasl.mechanism.label())
+                                    .show_ui(ui, |ui| {
+                                        ui.set_min_width(160.0);
+                                        for m in SaslMechanism::ALL {
+                                            ui.selectable_value(&mut sasl.mechanism, *m, m.label());
+                                        }
+                                    });
+                                ui.end_row();
+                                ui.label("用户名");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut sasl.username).desired_width(400.0),
+                                );
+                                ui.end_row();
+                                ui.label("密码");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut sasl.password)
+                                        .password(true)
+                                        .desired_width(400.0),
+                                );
+                                ui.end_row();
+                            }
+                        }
+
+                        BrokerKind::RabbitMq => {
+                            ui.label("主机");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut dlg.draft.rabbitmq.host)
+                                    .desired_width(400.0)
+                                    .hint_text("例如 localhost 或 10.0.0.1"),
+                            );
+                            ui.end_row();
+
+                            ui.label("端口");
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::DragValue::new(&mut dlg.draft.rabbitmq.port)
+                                        .range(0..=65535u16)
+                                        .speed(1.0),
+                                );
+                                ui.label(weak_small("0 = 默认端口（5672，启用 TLS 时为 5671）"));
                             });
-                        ui.end_row();
-                        ui.label("用户名");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut sasl.username).desired_width(400.0),
-                        );
-                        ui.end_row();
-                        ui.label("密码");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut sasl.password)
-                                .password(true)
-                                .desired_width(400.0),
-                        );
-                        ui.end_row();
+                            ui.end_row();
+
+                            ui.label("虚拟主机");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut dlg.draft.rabbitmq.virtual_host)
+                                    .desired_width(400.0)
+                                    .hint_text("/"),
+                            );
+                            ui.end_row();
+
+                            ui.label("用户名 / 密码");
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut dlg.draft.rabbitmq.username)
+                                        .desired_width(190.0),
+                                );
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut dlg.draft.rabbitmq.password)
+                                        .password(true)
+                                        .desired_width(190.0),
+                                );
+                            });
+                            ui.end_row();
+
+                            ui.label("TLS");
+                            ui.checkbox(&mut dlg.draft.rabbitmq.tls, "使用 AMQPS（TLS）加密连接");
+                            ui.end_row();
+
+                            ui.label("管理接口地址");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut dlg.draft.rabbitmq.management_url)
+                                    .desired_width(400.0)
+                                    .hint_text("http://host:15672，用于刷新队列列表；留空自动推算"),
+                            );
+                            ui.end_row();
+                            ui.label("");
+                            ui.label(weak_small("刷新队列依赖 RabbitMQ Management 插件；不可用时仍可发送"));
+                            ui.end_row();
+                        }
                     }
                 });
 
@@ -2525,6 +2716,103 @@ mod tests {
         harness.step();
         assert!(has_label(&harness, "所选任务的文件、Topic 与发送间隔"));
         assert!(has_label(&harness, "所选任务的发送进度、最近报文与日志"));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 新建连接对话框里切换 MQ 类型：表单随之切换（Kafka 地址 ↔ RabbitMQ 的主机 / 端口 / vhost…），
+    /// 名称还是默认值时跟着换成新类型的默认名。
+    #[test]
+    fn connection_dialog_switches_between_kafka_and_rabbitmq_forms() {
+        let cfg_path = empty_config();
+        let app = App::init(Some(cfg_path.clone()));
+        let mut harness = harness(app);
+        harness.step();
+        assert!(has_label(&harness, "Kafka 地址"));
+        assert!(!has_label(&harness, "主机"));
+
+        // 顶栏的主题下拉先绘制，对话框里的「MQ 类型」是第二个 ComboBox
+        fn kind_combo<'a>(h: &'a Harness<'_, App>) -> egui_kittest::Node<'a> {
+            let mut combos = h.query_all_by_role(egui::accesskit::Role::ComboBox);
+            let first = combos.next().expect("顶栏应有主题下拉框");
+            combos.next().unwrap_or_else(|| panic!("对话框应有 MQ 类型下拉框，只找到 {first:?}"))
+        }
+
+        kind_combo(&harness).click();
+        harness.step();
+        harness.get_by_label("RabbitMQ").click();
+        harness.run_steps(2);
+        assert!(has_label(&harness, "主机"));
+        assert!(has_label(&harness, "虚拟主机"));
+        assert!(has_label(&harness, "管理接口地址"));
+        assert!(!has_label(&harness, "Kafka 地址"), "切到 RabbitMQ 后不应再显示 Kafka 地址");
+        let dlg = harness.state().conn_dialog.as_ref().expect("对话框应仍然打开");
+        assert_eq!(dlg.draft.kind, BrokerKind::RabbitMq);
+        assert_eq!(dlg.draft.rabbitmq.host, "localhost", "RabbitMQ 表单应有可用的默认值");
+        assert_eq!(dlg.draft.name, "本地 RabbitMQ", "名称还是默认值时应跟着换成 RabbitMQ 的默认名");
+
+        kind_combo(&harness).click();
+        harness.step();
+        harness.get_by_label("Kafka").click();
+        harness.run_steps(2);
+        assert!(has_label(&harness, "Kafka 地址"));
+        assert!(!has_label(&harness, "主机"));
+        assert_eq!(harness.state().conn_dialog.as_ref().unwrap().draft.name, "本地 Kafka");
+
+        let _ = std::fs::remove_file(&cfg_path);
+    }
+
+    /// RabbitMQ 连接下的任务：三块区域的说明、表头、输入框标签都用 Routing Key 而不是 Topic，
+    /// 配置区多出 Exchange 与「自动声明队列」；Kafka 与 RabbitMQ 任务并存时表头两者都显示。
+    #[test]
+    fn rabbitmq_job_uses_routing_key_labels() {
+        let path = std::env::temp_dir().join(format!("mq-mock-hub-test-{}.json", config::new_id()));
+        std::fs::write(
+            &path,
+            r#"{
+  "version": 1,
+  "connections": [
+    {"id": "c1", "name": "本地 RabbitMQ", "kind": "rabbitmq",
+     "rabbitmq": {"host": "127.0.0.1", "port": 5672, "virtual_host": "/", "username": "guest", "password": "guest"}},
+    {"id": "c2", "name": "连接 B", "kind": "kafka",
+     "kafka": {"brokers": "127.0.0.1:2", "security_protocol": "plaintext"}}
+  ],
+  "jobs": [
+    {"id": "j1", "name": "任务 A", "connection_id": "c1", "data_file": "", "topic": "orders", "exchange": "", "auto_declare": true,
+     "interval": "1s", "auto_start": false},
+    {"id": "j2", "name": "任务 B", "connection_id": "c2", "data_file": "", "topic": "b",
+     "interval": "1s", "auto_start": false}
+  ],
+  "selected_connection_id": "c1",
+  "selected_job_id": "j1"
+}"#,
+        )
+        .unwrap();
+
+        let mut app = App::init(Some(path.clone()));
+        app.conn_dialog = None;
+        let mut harness = harness(app);
+        harness.step();
+
+        assert!(has_label(&harness, "127.0.0.1:5672"), "连接列表应显示 RabbitMQ 地址");
+        assert!(has_label(&harness, "任务「任务 A」的文件、Routing Key 与发送间隔"));
+        assert!(has_label(&harness, "任务「任务 A」· Routing Key orders 的发送进度、最近报文与日志"));
+        assert!(has_label(&harness, "Routing Key"), "配置区应以 Routing Key 作为输入框标签");
+        assert!(has_label(&harness, "Exchange"));
+        assert!(has_label(&harness, "自动声明队列"));
+        assert!(has_label(&harness, "刷新队列"), "左侧刷新按钮应拉取队列列表");
+        assert!(has_label(&harness, "Topic / Routing Key"), "Kafka 与 RabbitMQ 任务并存时表头应同时显示两者");
+        assert!(!has_label(&harness, "刷新 Topic"));
+        assert!(!has_label(&harness, "任务「任务 A」的文件、Topic 与发送间隔"));
+
+        // 切到 Kafka 任务后文案回到 Topic，Exchange 行消失
+        harness.state_mut().cfg.selected_connection_id = Some("c2".into());
+        harness.state_mut().cfg.selected_job_id = Some("j2".into());
+        harness.step();
+        assert!(has_label(&harness, "任务「任务 B」的文件、Topic 与发送间隔"));
+        assert!(!has_label(&harness, "Exchange"));
+        assert!(has_label(&harness, "刷新 Topic"));
+        assert!(!has_label(&harness, "刷新队列"));
 
         let _ = std::fs::remove_file(&path);
     }

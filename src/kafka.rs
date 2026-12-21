@@ -12,7 +12,9 @@ use rdkafka::producer::{BaseProducer, BaseRecord, DeliveryResult, Producer, Prod
 use rdkafka::types::RDKafkaErrorCode;
 use rdkafka::util::Timeout;
 
-use crate::config::KafkaConfig;
+use crate::config::{BrokerKind, KafkaConfig};
+
+pub use crate::broker::BrokerInfo;
 
 /// 当前构建是否带有 SSL 支持（cargo build --features kafka-ssl）。
 pub const SSL_SUPPORTED: bool = cfg!(feature = "kafka-ssl");
@@ -26,38 +28,6 @@ const POLL: Duration = Duration::from_millis(50);
 
 /// 单条报文的投递结果：成功时为 (partition, offset)，失败时为错误描述。
 pub type DeliveryOutcome = Result<(i32, i64), String>;
-
-#[derive(Debug, Clone, Default)]
-pub struct BrokerInfo {
-    pub brokers: Vec<String>,
-    pub topics: Vec<String>,
-}
-
-impl BrokerInfo {
-    pub fn summary(&self) -> String {
-        let mut s = format!(
-            "连接成功：{} 个 broker（{}），{} 个 topic",
-            self.brokers.len(),
-            self.brokers.join(", "),
-            self.topics.len()
-        );
-        if !self.topics.is_empty() {
-            let shown = self
-                .topics
-                .iter()
-                .take(8)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ");
-            s.push('：');
-            s.push_str(&shown);
-            if self.topics.len() > 8 {
-                s.push_str(" …");
-            }
-        }
-        s
-    }
-}
 
 /// 根据连接配置生成 librdkafka 的 ClientConfig（地址、认证、安全协议）。
 pub fn build_client_config(kafka: &KafkaConfig) -> Result<ClientConfig, String> {
@@ -188,7 +158,7 @@ pub fn probe(kafka: &KafkaConfig, timeout: Duration) -> Result<BrokerInfo, Strin
     let metadata = consumer
         .fetch_metadata(None, Timeout::After(timeout))
         .map_err(|e| format!("连接 Kafka 失败：{e}"))?;
-    let brokers = metadata
+    let brokers: Vec<String> = metadata
         .brokers()
         .iter()
         .map(|b| format!("{}:{}", b.host(), b.port()))
@@ -200,7 +170,14 @@ pub fn probe(kafka: &KafkaConfig, timeout: Duration) -> Result<BrokerInfo, Strin
         .map(|t| t.name().to_owned())
         .collect();
     topics.sort();
-    Ok(BrokerInfo { brokers, topics })
+    Ok(BrokerInfo {
+        kind: BrokerKind::Kafka,
+        endpoint: brokers.join(","),
+        health_label: format!("{} 个 broker", brokers.len()),
+        brokers,
+        targets: topics,
+        hint: None,
+    })
 }
 
 /// 判断元数据错误是否只是“topic 尚不存在”（集群允许自动创建时可以继续发送）。

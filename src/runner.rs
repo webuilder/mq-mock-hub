@@ -14,14 +14,20 @@ use std::time::{Duration, Instant, SystemTime};
 
 use chrono::Local;
 
-use crate::config::{Connection, MockJob};
+use crate::config::{BrokerKind, Connection, KafkaConfig, MockJob, RabbitMqConfig};
 use crate::kafka;
+use crate::rabbitmq::{self, QueueCheck};
 use crate::util;
 
 /// 运行日志最多保留的条数。
 pub const MAX_LOG_LINES: usize = 200;
 /// 停止 / 等待时轮询停止标志的周期。
 const POLL: Duration = Duration::from_millis(50);
+/// RabbitMQ 断线后，单条报文用于重连的总时间上限（与 Kafka 的 message.timeout.ms 一致）：
+/// 短暂闪断在这段时间内重连成功就不记失败；超过后才把当前这条报文记为发送失败。
+const RABBIT_RECONNECT_WINDOW: Duration = Duration::from_secs(5);
+/// 重连窗口内两次尝试之间的间隔。
+const RABBIT_RECONNECT_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
@@ -171,16 +177,21 @@ pub fn load_lines(path: &Path) -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
-/// 启动一个发送线程。会先同步校验数据文件与 topic，校验失败直接返回错误。
+/// 启动一个发送线程。会先同步校验数据文件与发送目标（Kafka topic / RabbitMQ routing key），
+/// 校验失败直接返回错误。
 pub fn spawn(job: MockJob, conn: Connection) -> Result<JobHandle, String> {
-    let topic = job.topic.trim().to_owned();
-    if topic.is_empty() {
-        return Err(format!("任务「{}」的 Topic 不能为空", job.name));
+    if job.topic.trim().is_empty() {
+        return Err(format!(
+            "任务「{}」的 {} 不能为空",
+            job.name,
+            conn.kind.target_label()
+        ));
     }
     if job.data_file.trim().is_empty() {
         return Err(format!("任务「{}」尚未指定数据文件", job.name));
     }
     let lines = load_lines(Path::new(&job.data_file))?;
+    let transport = make_transport(&job, &conn);
 
     let stop = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicBool::new(false));
@@ -198,14 +209,7 @@ pub fn spawn(job: MockJob, conn: Connection) -> Result<JobHandle, String> {
     let thread = thread::Builder::new()
         .name(format!("job-{}", job.name))
         .spawn(move || {
-            run(
-                &lines,
-                &topic,
-                interval,
-                &conn,
-                &thread_stop,
-                &thread_status,
-            );
+            run(&lines, transport, interval, &thread_stop, &thread_status);
             if let Ok(mut s) = thread_status.lock() {
                 s.running = false;
             }
@@ -221,48 +225,219 @@ pub fn spawn(job: MockJob, conn: Connection) -> Result<JobHandle, String> {
     })
 }
 
-fn run(
-    lines: &[String],
-    topic: &str,
-    interval: Duration,
-    conn: &Connection,
-    stop: &AtomicBool,
-    status: &Shared,
-) {
-    log(
-        status,
-        Level::Info,
-        format!(
-            "正在连接 {}（{}）…",
-            conn.kafka.brokers,
-            conn.kafka.security_protocol.short_label()
-        ),
-    );
-    let mut producer = match kafka::SyncProducer::create(&conn.kafka) {
-        Ok(p) => p,
-        Err(e) => return fail(status, e),
-    };
-    // 预取元数据：验证连通性；topic 尚不存在时交给发送阶段自动创建
-    match producer.fetch_metadata(topic, Duration::from_secs(10)) {
-        Ok(_) => {}
-        Err(e) if kafka::is_unknown_topic(&e) => {
-            log(
-                status,
-                Level::Info,
-                format!("topic「{topic}」尚不存在，发送时将尝试自动创建"),
-            );
+/// 发送通道的抽象：Kafka 与 RabbitMQ 各实现一份，`run` 的循环节奏、日志与统计与具体 MQ 无关。
+trait Transport: Send {
+    /// 「已连接，开始向…发送」一句里嵌入的目标描述，自带前导空格，例如 " topic「orders」"
+    fn destination(&self) -> String;
+    /// 建立连接；失败返回导致任务停止的错误。进度 / 警告通过 `emit` 写入运行日志。
+    fn connect(&mut self, emit: &dyn Fn(Level, String)) -> Result<(), String>;
+    /// 同步发送一条报文，成功返回写入日志的回执（例如 "orders[0] offset=12"）。
+    fn send(&mut self, emit: &dyn Fn(Level, String), payload: &[u8]) -> Result<String, String>;
+    /// 停止时收尾：等待在途报文、关闭连接。
+    fn finish(&mut self);
+}
+
+/// 按任务所属连接的 MQ 类型创建发送通道。
+fn make_transport(job: &MockJob, conn: &Connection) -> Box<dyn Transport> {
+    match conn.kind {
+        BrokerKind::Kafka => Box::new(KafkaTransport {
+            kafka: conn.kafka.clone(),
+            topic: job.topic.trim().to_owned(),
+            producer: None,
+        }),
+        BrokerKind::RabbitMq => Box::new(RabbitTransport {
+            cfg: conn.rabbitmq.clone(),
+            exchange: job.exchange.trim().to_owned(),
+            routing_key: job.topic.trim().to_owned(),
+            auto_declare: job.auto_declare,
+            publisher: None,
+        }),
+    }
+}
+
+/// Kafka：acks=all 的同步生产者，每条报文等 broker 确认后才计时下一条。
+struct KafkaTransport {
+    kafka: KafkaConfig,
+    topic: String,
+    producer: Option<kafka::SyncProducer>,
+}
+
+impl Transport for KafkaTransport {
+    fn destination(&self) -> String {
+        format!(" topic「{}」", self.topic)
+    }
+
+    fn connect(&mut self, emit: &dyn Fn(Level, String)) -> Result<(), String> {
+        emit(
+            Level::Info,
+            format!(
+                "正在连接 {}（{}）…",
+                self.kafka.brokers,
+                self.kafka.security_protocol.short_label()
+            ),
+        );
+        let producer = kafka::SyncProducer::create(&self.kafka)?;
+        // 预取元数据：验证连通性；topic 尚不存在时交给发送阶段自动创建
+        match producer.fetch_metadata(&self.topic, Duration::from_secs(10)) {
+            Ok(_) => {}
+            Err(e) if kafka::is_unknown_topic(&e) => {
+                emit(
+                    Level::Info,
+                    format!("topic「{}」尚不存在，发送时将尝试自动创建", self.topic),
+                );
+            }
+            Err(e) => {
+                return Err(format!(
+                    "无法连接 Kafka 或获取 topic「{}」的元数据，请检查地址、网络，或集群是否允许自动创建 topic：{e}",
+                    self.topic
+                ))
+            }
         }
-        Err(e) => {
-            return fail(
-                status,
-                format!(
-                    "无法连接 Kafka 或获取 topic「{topic}」的元数据，请检查地址、网络，或集群是否允许自动创建 topic：{e}"
-                ),
+        self.producer = Some(producer);
+        Ok(())
+    }
+
+    fn send(&mut self, _emit: &dyn Fn(Level, String), payload: &[u8]) -> Result<String, String> {
+        let producer = self
+            .producer
+            .as_mut()
+            .ok_or_else(|| "Kafka 生产者尚未创建".to_owned())?;
+        match producer.send_sync(&self.topic, payload) {
+            Ok((partition, offset)) => Ok(format!("{}[{partition}] offset={offset}", self.topic)),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn finish(&mut self) {
+        if let Some(p) = &self.producer {
+            p.flush(Duration::from_secs(5));
+        }
+    }
+}
+
+/// RabbitMQ：confirm 模式的 channel，每条报文等 broker ack；mandatory，无法路由记为失败。
+struct RabbitTransport {
+    cfg: RabbitMqConfig,
+    exchange: String,
+    routing_key: String,
+    auto_declare: bool,
+    publisher: Option<rabbitmq::Publisher>,
+}
+
+impl Transport for RabbitTransport {
+    fn destination(&self) -> String {
+        if self.exchange.is_empty() {
+            format!(" routing key「{}」（默认交换机）", self.routing_key)
+        } else {
+            format!(
+                " exchange「{}」→ routing key「{}」",
+                self.exchange, self.routing_key
             )
         }
     }
+
+    fn connect(&mut self, emit: &dyn Fn(Level, String)) -> Result<(), String> {
+        emit(
+            Level::Info,
+            format!("正在连接 {}…", self.cfg.endpoint()),
+        );
+        let mut publisher = rabbitmq::Publisher::connect(
+            &self.cfg,
+            &self.exchange,
+            &self.routing_key,
+            self.auto_declare,
+            Duration::from_secs(10),
+        )?;
+        match publisher.ensure_queue() {
+            Ok(QueueCheck::Skipped) => {}
+            Ok(QueueCheck::Exists) => {
+                emit(
+                    Level::Info,
+                    format!("队列「{}」已存在", self.routing_key),
+                );
+            }
+            Ok(QueueCheck::Declared) => {
+                emit(
+                    Level::Success,
+                    format!(
+                        "队列「{}」不存在，已自动声明为持久化队列",
+                        self.routing_key
+                    ),
+                );
+            }
+            Ok(QueueCheck::ParamsMismatch) => {
+                emit(
+                    Level::Info,
+                    format!(
+                        "注意：队列「{}」已存在，但持久化等参数与默认声明不一致，按现有队列发送",
+                        self.routing_key
+                    ),
+                );
+            }
+            Err(e) => return Err(e),
+        }
+        self.publisher = Some(publisher);
+        Ok(())
+    }
+
+    fn send(&mut self, emit: &dyn Fn(Level, String), payload: &[u8]) -> Result<String, String> {
+        let publisher = self
+            .publisher
+            .as_mut()
+            .ok_or_else(|| "RabbitMQ 连接尚未建立".to_owned())?;
+        if !publisher.is_connected() {
+            // broker 重启 / 网络闪断：按原参数重连，并重新检查目标队列。
+            // 在重连窗口内反复尝试（broker 重启通常只需几秒），避免每个 tick 都记一条失败
+            emit(
+                Level::Info,
+                "与 RabbitMQ 的连接已断开，正在重连…".to_owned(),
+            );
+            let deadline = Instant::now() + RABBIT_RECONNECT_WINDOW;
+            // 只有窗口内一直失败才会带着最后一次的错误跳出循环；只要有一次成功就算重连成功
+            let mut failure: Option<String> = None;
+            loop {
+                match publisher
+                    .reconnect()
+                    .and_then(|_| publisher.ensure_queue().map(|_| ()))
+                {
+                    Ok(()) => break,
+                    Err(e) => {
+                        if Instant::now() >= deadline {
+                            failure = Some(e);
+                            break;
+                        }
+                        thread::sleep(RABBIT_RECONNECT_RETRY_DELAY);
+                    }
+                }
+            }
+            match failure {
+                None => emit(Level::Success, "已重新连接 RabbitMQ".to_owned()),
+                Some(e) => return Err(format!("重连失败：{e}")),
+            }
+        }
+        publisher.send(payload)
+    }
+
+    fn finish(&mut self) {
+        if let Some(p) = self.publisher.as_mut() {
+            p.shutdown();
+        }
+    }
+}
+
+fn run(
+    lines: &[String],
+    mut transport: Box<dyn Transport>,
+    interval: Duration,
+    stop: &AtomicBool,
+    status: &Shared,
+) {
+    let emit = |level: Level, msg: String| log(status, level, msg);
+    if let Err(e) = transport.connect(&emit) {
+        return fail(status, e);
+    }
     if stop.load(Ordering::SeqCst) {
-        producer.flush(Duration::from_secs(2));
+        transport.finish();
         if let Ok(mut s) = status.lock() {
             s.finished_at = Some(SystemTime::now());
         }
@@ -277,7 +452,8 @@ fn run(
         status,
         Level::Success,
         format!(
-            "已连接，开始向 topic「{topic}」发送：共 {} 行，间隔 {} ms，按行循环",
+            "已连接，开始向{}发送：共 {} 行，间隔 {} ms，按行循环",
+            transport.destination(),
             lines.len(),
             interval.as_millis()
         ),
@@ -288,10 +464,10 @@ fn run(
     while !stop.load(Ordering::SeqCst) {
         let mut round_done: Option<u64> = None;
         let line = &lines[idx];
-        let outcome = producer.send_sync(topic, line.as_bytes());
+        let outcome = transport.send(&emit, line.as_bytes());
         let now = SystemTime::now();
         match outcome {
-            Ok((partition, offset)) => {
+            Ok(receipt) => {
                 let mut milestone = None;
                 if let Ok(mut s) = status.lock() {
                     s.sent += 1;
@@ -304,7 +480,7 @@ fn run(
                 log(
                     status,
                     Level::Success,
-                    format!("第 {} 行 → {topic}[{partition}] offset={offset}：{}", idx + 1, util::preview(line, 80)),
+                    format!("第 {} 行 → {receipt}：{}", idx + 1, util::preview(line, 80)),
                 );
                 if let Some((sent, round)) = milestone {
                     log(status, Level::Info, format!("已发送 {sent} 条（第 {round} 轮）"));
@@ -359,7 +535,7 @@ fn run(
     }
 
     log(status, Level::Info, "收到停止指令，正在等待尚未确认的报文…");
-    producer.flush(Duration::from_secs(5));
+    transport.finish();
     let (sent, failed) = match status.lock() {
         Ok(s) => (s.sent, s.failed),
         Err(p) => {
@@ -406,6 +582,7 @@ mod tests {
                 security_protocol: SecurityProtocol::Plaintext,
                 sasl: None,
             },
+            rabbitmq: RabbitMqConfig::default(),
         }
     }
 
@@ -416,6 +593,8 @@ mod tests {
             connection_id: "c1".to_owned(),
             data_file: data_file.to_owned(),
             topic: topic.to_owned(),
+            exchange: String::new(),
+            auto_declare: true,
             interval: Interval::OneSecond,
             auto_start: false,
         }
@@ -452,6 +631,31 @@ mod tests {
         let missing = std::env::temp_dir().join("mq-mock-hub-does-not-exist.txt");
         let err = spawn(job("t", missing.to_str().unwrap()), conn()).err().unwrap();
         assert!(err.contains("读取数据文件失败"), "{err}");
+    }
+
+    #[test]
+    fn spawn_validates_rabbitmq_routing_key() {
+        let mut conn = conn();
+        conn.kind = BrokerKind::RabbitMq;
+        let err = spawn(job("   ", "x.txt"), conn.clone()).err().unwrap();
+        assert!(err.contains("Routing Key"), "{err}");
+        assert!(!err.contains("Topic"), "{err}");
+    }
+
+    #[test]
+    fn transport_destination_describes_target() {
+        let mut j = job("orders", "x.txt");
+        let kafka = make_transport(&j, &conn());
+        assert_eq!(kafka.destination(), " topic「orders」");
+
+        let mut conn = conn();
+        conn.kind = BrokerKind::RabbitMq;
+        let rabbit = make_transport(&j, &conn);
+        assert_eq!(rabbit.destination(), " routing key「orders」（默认交换机）");
+
+        j.exchange = " orders.direct ".to_owned();
+        let rabbit = make_transport(&j, &conn);
+        assert_eq!(rabbit.destination(), " exchange「orders.direct」→ routing key「orders」");
     }
 
     #[test]
