@@ -87,4 +87,4 @@ prev="$(git -C "$root" describe --tags --abbrev=0 "$tag^" 2>/dev/null || true)"
 TEMPLATE
 } > "$out"
 
-echo "已生成 $out：更新内容来自 CHANGELOG.md 的 [$tag] 段落${prev:+，对比链接 $prev...$tag}"
+echo "已生成 ${out}：更新内容来自 CHANGELOG.md 的 [${tag}] 段落${prev:+，对比链接 ${prev}...${tag}}"
