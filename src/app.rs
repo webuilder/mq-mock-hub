@@ -1119,12 +1119,27 @@ impl App {
             ui.label(weak("还没有连接。点击「+ 新建」创建一个 Kafka 或 RabbitMQ 连接。"));
         }
 
+        /// 所选卡片操作行上的小按钮：返回（本帧是否被点击，指针是否停在它上面）
+        fn action_button(ui: &mut egui::Ui, text: &str) -> (bool, bool) {
+            let r = ui.small_button(text);
+            (r.clicked(), r.hovered())
+        }
+
         for conn in &conns {
             let is_sel = Some(&conn.id) == selected.as_ref();
-            let jobs = self.cfg.jobs_of(&conn.id);
-            let running = jobs.iter().filter(|j| self.is_running(&j.id)).count();
+            let (job_count, running) = {
+                let jobs = self.cfg.jobs_of(&conn.id);
+                (
+                    jobs.len(),
+                    jobs.iter().filter(|j| self.is_running(&j.id)).count(),
+                )
+            };
             let health = self.health.get(&conn.id).cloned();
             let refreshing = self.refreshing_topics(&conn.id);
+            let refresh_label = match conn.kind {
+                BrokerKind::Kafka => "刷新 Topic",
+                BrokerKind::RabbitMq => "刷新队列",
+            };
 
             let fill = if is_sel {
                 ui.visuals().selection.bg_fill.gamma_multiply(0.35)
@@ -1136,53 +1151,95 @@ impl App {
             } else {
                 egui::Stroke::NONE
             };
-            let resp = egui::Frame::default()
-                .fill(fill)
-                .stroke(stroke)
-                .corner_radius(6.0)
-                .inner_margin(8.0)
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&conn.name).strong().size(15.0));
-                        ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(RichText::new(conn.kind.label()).weak().small().monospace());
+            let mut over_actions = false;
+
+            // 整张卡片是一个点击区，用来切换选中。卡片的点击区必须登记在卡片内的按钮之前，
+            // 按钮才能拿到点击：egui 做命中测试时，同一点击落在多个控件上取最后登记的那个。
+            // 所以这里用 scope_builder(UiBuilder::sense(click))——egui 保证该子 Ui 的点击区位于
+            // 它所包含的所有控件之下；不能对 Frame::show 的 response 事后调 interact(click)，
+            // 那样会登记在按钮之后，卡片会抢走按钮上的点击。
+            let card = ui.scope_builder(
+                egui::UiBuilder::new()
+                    .id_salt(&conn.id)
+                    .sense(egui::Sense::click()),
+                |ui| {
+                    // egui 默认 interaction.selectable_labels = true，可选中的 Label 自己带 click + drag
+                    // （用来拖选文字），而且登记在卡片之上——点在卡片文字上时，点击会被文字"吃掉"，
+                    // 卡片收不到。卡片作为列表项不需要拖选文字，关掉它，文字就只响应 hover（提示仍可用），
+                    // 点击落回整张卡片。
+                    ui.style_mut().interaction.selectable_labels = false;
+                    egui::Frame::default()
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(6.0)
+                        .inner_margin(8.0)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&conn.name).strong().size(15.0));
+                                ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(RichText::new(conn.kind.label()).weak().small().monospace());
+                                });
+                            });
+                            ui.add(
+                                egui::Label::new(RichText::new(conn.summary()).weak().small().monospace())
+                                    .truncate(),
+                            )
+                            .on_hover_text(conn.summary());
+                            ui.horizontal(|ui| {
+                                ui.label(weak_small(format!("{} 个任务", job_count)));
+                                if running > 0 {
+                                    ui.label(Tone::Ok.text(ui, format!("{running} 个运行中")).small());
+                                }
+                                if refreshing {
+                                    ui.spinner();
+                                } else {
+                                    match &health {
+                                        Some(Ok(label)) => ui.label(
+                                            Tone::Ok.text(ui, format!("在线 · {label}")).small(),
+                                        ),
+                                        Some(Err(_)) => ui.label(Tone::Err.text(ui, "无法连接").small()),
+                                        None => ui.label(weak_small("未测试")),
+                                    };
+                                }
+                            });
+
+                            // 编辑 / 测试连接 / 刷新 / 删除 跟随所选连接，放在所选卡片内部，
+                            // 而不是固定在整个列表的最下方
+                            if is_sel {
+                                ui.separator();
+                                ui.horizontal_wrapped(|ui| {
+                                    let (c, h) = action_button(ui, "编辑");
+                                    over_actions |= h;
+                                    if c {
+                                        self.open_edit_connection_dialog();
+                                    }
+                                    let (c, h) = action_button(ui, "测试连接");
+                                    over_actions |= h;
+                                    if c {
+                                        self.probe_connection(conn);
+                                        self.toast_ok("正在测试连接…");
+                                    }
+                                    let (c, h) = action_button(ui, refresh_label);
+                                    over_actions |= h;
+                                    if c {
+                                        self.refresh_topics(&conn.id);
+                                    }
+                                    let (c, h) = action_button(ui, "删除");
+                                    over_actions |= h;
+                                    if c {
+                                        self.confirm = Some(Confirm::DeleteConnection(conn.id.clone()));
+                                    }
+                                });
+                            }
                         });
-                    });
-                    ui.add(
-                        egui::Label::new(RichText::new(conn.summary()).weak().small().monospace())
-                            .truncate(),
-                    )
-                    .on_hover_text(conn.summary());
-                    ui.horizontal(|ui| {
-                        ui.label(weak_small(format!("{} 个任务", jobs.len())));
-                        if running > 0 {
-                            ui.label(Tone::Ok.text(ui, format!("{running} 个运行中")).small());
-                        }
-                        if refreshing {
-                            ui.spinner();
-                        } else {
-                            match &health {
-                                Some(Ok(label)) => ui.label(
-                                    Tone::Ok.text(ui, format!("在线 · {label}")).small(),
-                                ),
-                                Some(Err(_)) => ui.label(Tone::Err.text(ui, "无法连接").small()),
-                                None => ui.label(weak_small("未测试")),
-                            };
-                        }
-                    });
-                })
-                .response;
-            // egui::Frame 返回的 response 只带 Sense::hover()，clicked() 永远是 false，
-            // 必须显式加上 Sense::click()，否则连接多于一个时根本无法切换选中。
-            // 行内的标签本身只响应 hover，命中测试会落到整行，所以点在文字上同样生效。
-            let resp = resp
-                .interact(egui::Sense::click())
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            let resp = if let Some(Err(e)) = &health {
-                resp.on_hover_text(format!("连接测试失败：{e}"))
-            } else {
-                resp
+                },
+            );
+            let resp = card.response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let resp = match &health {
+                // 指针停在操作按钮上时不弹连接错误的提示，免得挡住按钮
+                Some(Err(e)) if !over_actions => resp.on_hover_text(format!("连接测试失败：{e}")),
+                _ => resp,
             };
             if resp.clicked() {
                 clicked = Some(conn.id.clone());
@@ -1192,44 +1249,6 @@ impl App {
         if let Some(id) = clicked {
             self.select_connection(id);
         }
-        // 切换选中可能就发生在本帧，下面几个按钮要以切换后的选中项为准
-        let selected = self.cfg.selected_connection_id.clone();
-
-        ui.add_space(2.0);
-        ui.horizontal_wrapped(|ui| {
-            let has = selected.is_some();
-            let sel = selected.clone();
-            ui.add_enabled_ui(has, |ui| {
-                if ui.button("编辑").clicked() {
-                    self.open_edit_connection_dialog();
-                }
-                if ui.button("测试连接").clicked() {
-                    if let Some(c) = self.cfg.connection(sel.as_deref().unwrap_or("")).cloned() {
-                        self.probe_connection(&c);
-                        self.toast_ok("正在测试连接…");
-                    }
-                }
-                let kind = sel
-                    .as_deref()
-                    .and_then(|id| self.cfg.connection(id))
-                    .map(|c| c.kind)
-                    .unwrap_or(BrokerKind::Kafka);
-                let refresh_label = match kind {
-                    BrokerKind::Kafka => "刷新 Topic".to_owned(),
-                    BrokerKind::RabbitMq => "刷新队列".to_owned(),
-                };
-                if ui.button(refresh_label).clicked() {
-                    if let Some(id) = sel.as_deref() {
-                        self.refresh_topics(id);
-                    }
-                }
-                if ui.button("删除").clicked() {
-                    if let Some(id) = sel.clone() {
-                        self.confirm = Some(Confirm::DeleteConnection(id));
-                    }
-                }
-            });
-        });
     }
 
     /// 上半部分：任务列表 + 任务配置，占中央区域的剩余高度，内容多时可滚动。
@@ -2491,6 +2510,94 @@ mod tests {
             (Some("c1".into()), Some("j1".into())),
             "再点击「连接 A」应切回 A"
         );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 回归测试：所选连接卡片里的「编辑 / 测试连接 / 刷新 / 删除」要跟着选中项走，而且必须点得到。
+    ///
+    /// 按钮放进卡片后，卡片的点击区必须登记在按钮之前（scope_builder + UiBuilder::sense）；
+    /// 否则 egui 做命中测试时同一点击落在多个控件上会取最后登记的那个，卡片会抢走按钮上的点击：
+    /// 按钮看着在，点了却只是"选中了这张卡片"。
+    #[test]
+    fn connection_card_actions_follow_selection_and_are_clickable() {
+        let path = two_connection_config();
+        let app = App::init(Some(path.clone()));
+        let mut harness = harness(app);
+        harness.step();
+
+        /// 任务表格的「连接」列会渲染同名文本，这里取最靠左（侧栏）的那个节点的矩形
+        fn leftmost(h: &Harness<'_, App>, label: &str) -> egui::Rect {
+            h.query_all_by_label(label)
+                .min_by(|a, b| a.rect().left().total_cmp(&b.rect().left()))
+                .unwrap_or_else(|| panic!("界面上找不到「{label}」"))
+                .rect()
+        }
+
+        // 初始选中 A：操作行只出现一次，且在 A 的卡片里（A 名称下方、B 卡片之上、与名称左对齐）
+        let (name_a, name_b) = (leftmost(&harness, "连接 A"), leftmost(&harness, "连接 B"));
+        assert_eq!(
+            harness.query_all_by_label("编辑").count(),
+            1,
+            "操作行只应出现在选中的那张卡片上"
+        );
+        let edit = harness.get_by_label("编辑").rect();
+        assert!(
+            edit.top() >= name_a.bottom() && edit.bottom() <= name_b.top(),
+            "「编辑」应位于「连接 A」的卡片内：按钮 {edit:?}，A 名称 {name_a:?}，B 名称 {name_b:?}"
+        );
+        assert!(
+            (edit.left() - name_a.left()).abs() < 1.5,
+            "操作行应与卡片内的名称左对齐：按钮左边 {}，名称左边 {}",
+            edit.left(),
+            name_a.left()
+        );
+
+        // 点卡片里的「编辑」：打开的是 A 的编辑对话框，点击没有被卡片抢走
+        harness.get_by_label("编辑").click();
+        harness.step();
+        let dlg = harness.state().conn_dialog.as_ref().expect("点「编辑」应打开对话框");
+        assert!(dlg.editing, "应是编辑已有连接，而不是新建");
+        assert_eq!(dlg.draft.id, "c1");
+
+        // 对话框是屏幕居中锚定的 Window：刚打开的那一帧还不知道自己的尺寸，位置要等下一帧
+        // 量出尺寸后才稳定。多跑一帧再取「取消」的位置，否则会点到旧位置上。
+        harness.step();
+        harness.get_by_label("取消").click();
+        harness.step();
+        assert!(harness.state().conn_dialog.is_none(), "点「取消」后对话框应关闭");
+
+        // 切到 B：操作行跟着到 B 的卡片里，再点「编辑」打开的就是 B
+        let row_b = harness
+            .query_all_by_label("连接 B")
+            .min_by(|a, b| a.rect().left().total_cmp(&b.rect().left()))
+            .unwrap();
+        row_b.click();
+        harness.step();
+        assert_eq!(
+            harness.state().cfg.selected_connection_id.as_deref(),
+            Some("c2"),
+            "点击「连接 B」应切换选中"
+        );
+        // 切换选中发生在点击那一帧的末尾（两张卡片此时已按旧选中项画完），
+        // 再跑一帧，操作行才会出现在 B 的卡片里
+        harness.step();
+        let name_b = leftmost(&harness, "连接 B");
+        let edit = harness.get_by_label("编辑").rect();
+        assert_eq!(
+            harness.query_all_by_label("编辑").count(),
+            1,
+            "切换后操作行仍只出现一次"
+        );
+        assert!(
+            edit.top() >= name_b.bottom() && (edit.left() - name_b.left()).abs() < 1.5,
+            "切换选中后「编辑」应移到「连接 B」的卡片里：按钮 {edit:?}，B 名称 {name_b:?}"
+        );
+
+        harness.get_by_label("编辑").click();
+        harness.step();
+        let dlg = harness.state().conn_dialog.as_ref().expect("应打开对话框");
+        assert_eq!(dlg.draft.id, "c2", "应打开「连接 B」的编辑对话框");
 
         let _ = std::fs::remove_file(&path);
     }
