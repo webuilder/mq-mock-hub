@@ -30,6 +30,7 @@ Get-CimInstance Win32_Process -Filter "Name='mq-mock-hub.exe'" | ForEach-Object 
 - 提交信息用中文，格式「类型：做了什么」，类型有 新增 / 修复 / 优化 / 发版 等
 - 提交作者是 `lijian <4362378@qq.com>`
 - 文本文件在 Windows 工作区里是 CRLF、无 BOM，`*.sh` 必须是 LF（见 `.gitattributes`）；`cargo` 改写 `Cargo.lock` 后行尾会变成 LF，提交内容不受影响，改回 CRLF 即可保持一致
+- bash 脚本里的变量引用一律写成 `${var}`（带花括号）：macOS 自带的 bash 3.2 在 UTF-8 locale 下会把紧跟变量名的中文的首字节算进变量名（如 `$out：` 被当成变量 `out\xEF`），配合 `set -u` 直接报 unbound variable，而 Linux 上的 bash 5 毫无问题；v0.1.6 发版时 `tools/release-notes.sh` 就因此只在 macOS runner 上失败
 
 ## 发版
 
