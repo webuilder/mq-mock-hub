@@ -41,6 +41,13 @@ jobs:
     needs: changelog
     runs-on: windows-latest
     timeout-minutes: 45
+    env:
+      # 不设置 CMAKE_GENERATOR 时，cmake crate 会用 cc 的无优化参数整体替换 CMAKE_C_FLAGS_RELEASE，
+      # librdkafka 因此丢掉 /O2 /Ob2 /NDEBUG（rust-lang/cmake-rs#277），exe 体积多出约 3MB。
+      # 显式指定生成器后 cmake crate 不再覆盖，librdkafka 走 CMake 默认的 Release 优化参数。
+      # 生成器名须与 runner 上最新的 VS 一致（当前 windows-latest 是 VS 2026）；镜像升级后构建会直接报错，届时改这里即可。
+      # 必须放在 job 级 env：Swatinem/rust-cache 的缓存 key 包含 CMAKE* 环境变量，key 变化才不会复用旧的未优化 rdkafka.lib。
+      CMAKE_GENERATOR: Visual Studio 18 2026
     steps:
       - uses: actions/checkout@v5
 
